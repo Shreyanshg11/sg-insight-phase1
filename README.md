@@ -1,8 +1,21 @@
 # SG-Insight
 
-> **Version 1.0.0 (consolidated release).** Codex security base (signed sessions, scrypt, persistent logout revocation, backup/restore) plus selected hardening and ML improvements. See `SG_INSIGHT_CONSOLIDATED_RELEASE_REPORT.md` for exactly what was integrated, the verified test counts, and what remains unverified.
+> **Version 1.1.0 (release candidate).** Single-operator workbench with signed sessions, supervised ML (including boolean features, prediction and reports), a pie chart builder, a theme-aware light/dark UI, security hardening from the v1.1 audit, and CI. **Docker, Nginx and GitHub Actions deployment are NOT verified** (see [Verification status](#verification-status)); this is not declared production-ready. Historical `SG_INSIGHT_*_REPORT.md`, `PHASE_*` and checklist files are point-in-time records from earlier phases and are superseded by this README and `VERIFICATION_REPORT_v1.1.0.md`.
 
 SG-Insight is a local-first data analysis workbench. It provides profiling, data quality checks, human-confirmed cleaning, version history, analytics, supervised ML, charts, reports, and optional AI explanations. Statistical profiling, analytics, ML, cleaning, and exports run without an AI service.
+
+## Features
+
+- **Data intake:** CSV/XLSX upload with size, row and column limits; bundled sample datasets.
+- **Profiling and quality:** column profiles, quality score, warnings, health dashboard, risk/readiness panels.
+- **Human-confirmed cleaning:** every change is previewed and confirmed; linear version history with undo, compare, restore and export. Cleaning recommendations can be reviewed, dismissed and restored.
+- **Copilot:** investigation-goal driven proposals that apply only after explicit confirmation (optional Ollama explanations).
+- **EDA and analytics:** distributions, relationships, category and correlation analysis, filtering, feature engineering.
+- **Visualization:** chart recommendations (histogram, bar, line, scatter, box, heatmap), pinned dashboard, chart explanations, and a **pie/donut chart builder** on the Visualization tab ("Create a pie chart": choose a column with 8 or fewer distinct values, then explain or pin it like any chart). The 8-category limit is enforced by the backend (`POST /api/dataset/chart-preview`, dashboard pin and explain).
+- **Supervised ML:** classification and regression (random forest, logistic/linear regression) with held-out evaluation, cross-validation, leakage checks and feature importance. Boolean (true/false) feature columns are supported and encoded identically for training and prediction. A trained model can **predict new rows** from a generated form, and the evaluation can be downloaded as an **HTML or XLSX report**. The model is cached in memory only, for the dataset version it was trained on; cleaning, undo or restore requires retraining.
+- **Reports:** analysis report export as Markdown, HTML, PDF or Jupyter notebook.
+- **Appearance:** light/dark theme toggle in the top bar. Charts and all UI colours come from CSS variables, so both themes are consistent. Only an explicit choice is saved in the browser; before that the app follows the OS preference.
+- **Operations:** optional single-operator login, per-client rate limits, backup/restore CLI, readiness probes, opt-in idle-dataset cleanup.
 
 ## Requirements
 
@@ -70,6 +83,12 @@ If Ollama is stopped or the model is missing, `/api/ai/status` reports the state
 | `SG_INSIGHT_TRUST_PROXY` | unset (off) | Opt-in. When true, the client IP for rate limits is read from `X-Real-IP`, but only for requests whose direct peer is listed in `SG_INSIGHT_TRUSTED_PROXIES`. Never enable it when the backend port is reachable by untrusted clients. |
 | `SG_INSIGHT_TRUSTED_PROXIES` | unset | Comma-separated addresses/CIDRs of your reverse proxy (required with `SG_INSIGHT_TRUST_PROXY`; `0.0.0.0/0` is refused at startup). |
 | `LOG_LEVEL` | `INFO` | Python logging level. Unhandled errors are logged server-side and returned to clients as a generic JSON 500. |
+| `AI_PROVIDER` | `ollama` | Only `ollama` is supported; any other value is rejected. |
+| `SG_INSIGHT_LOG_LEVEL` | `INFO` | Log level for the `sg_insight` logger. |
+| `SG_INSIGHT_PROPOSAL_TTL_SECONDS` | `1800` | Lifetime of unconfirmed Copilot proposals. |
+| `SG_INSIGHT_MAX_SESSION_MEMORY_MB` | `768` | Per-dataset in-memory size limit across versions. |
+| `SG_INSIGHT_MIN_FREE_DISK_MB` | `100` | Writes are refused below this much free disk. |
+| `RENDER` | unset | Set automatically by Render; forces production behaviour (auth, Secure cookies, rate-limit proxy handling). |
 
 ### Single-operator authentication
 
@@ -124,25 +143,70 @@ Upload limits: 50 MB compressed upload, 250 MB expanded XLSX, 1,000,000 rows, 50
 
 The store uses Python pickle files for internally generated DataFrames. Never allow untrusted users or processes to write into the storage directory. Restrict filesystem permissions and back it up as sensitive data. Multi-tenant hosting should migrate this format to a non-executable data format and use an ownership-aware database design before launch.
 
+## Architecture and project structure
+
+```
+backend/   FastAPI app (app/main.py). routers/ = HTTP layer, engines/ = analysis, ML, reports and charts,
+           core/ = sessions, auth, persistence (SQLite + pickle), rate limits, backup, model cache, export safety.
+           tests/ = pytest suite.   Dockerfile, requirements*.txt, constraints.txt
+frontend/  React + Vite + Tailwind. src/components/* (workbench tabs), src/api/client.js, src/lib/* (pure helpers + node tests).
+           e2e/ = jsdom UI check (run-e2e.*) and the real-browser script (browser-e2e.cjs).   Dockerfile, nginx.conf
+.github/workflows/ci.yml   backend tests, frontend lint/test/build/e2e, docker build (not yet run on GitHub)
+docker-compose.yml, render.yaml, DEPLOYMENT_RUNBOOK.md
+```
+
+Single process, single operator: datasets live in memory per process and are persisted to SQLite plus pickle version files under `SG_INSIGHT_DATA_DIR`.
+
+## ML model lifecycle
+
+- Training (`POST /api/dataset/train-model`) fits on a training split, evaluates on a held-out split and caches **one model per dataset in memory** (20 datasets maximum, least recently used evicted).
+- A cached model is valid only for the exact dataset version it was trained on, tracked by version number **and** the data object, because version numbers are reused after undo. Cleaning, undo, restore or deletion makes it stale: `/ml/predict` answers 409 "Retrain before predicting".
+- Deleting or purging a dataset evicts its model. Models are **never written to disk** (no pickled model files) and are lost on restart; they are not in backups. Retrain after a restart.
+- `/ml/report` reuses the cached evaluation only for identical settings and unchanged data; otherwise it re-runs the same deterministic evaluation. Reports never modify data or the cached model.
+
+## Security notes
+
+- **Authentication:** optional single-operator login (scrypt hash, signed HttpOnly SameSite=Strict cookie, server-side logout revocation). When login is enabled every `/api/*` route except `/api/auth/status`, `/api/auth/login`, `/api/healthz` and `/api/readyz` requires a session, and so do `/docs`, `/redoc` and `/openapi.json`. A test enumerates the OpenAPI paths to enforce this.
+- **Origin check:** state-changing requests from a non-allowed `Origin` are rejected (403) when login is enabled; CORS grants only `CORS_ORIGINS`.
+- **Exports:** CSV/XLSX exports and ML XLSX reports neutralise spreadsheet formula injection (text starting with `=`, `@`, or `+`/`-` followed by non-numeric text is prefixed with a quote). HTML reports escape all dataset-derived text; PDF report text is escaped for ReportLab.
+- **Input handling:** dataset ids must be UUIDs (no path or SQL use of raw ids), uploads are type/size/row/column limited, request bodies are capped, and 5xx responses are generic.
+- **Storage trust:** version files are pickles and are only ever read from the data directory the app wrote. Restrict filesystem access to that directory; do not deploy it multi-tenant without replacing pickle with a safe format.
+- **Secrets:** never commit `.env`; set `SG_INSIGHT_AUTH_PASSWORD_HASH` and `SG_INSIGHT_SESSION_SECRET` (>= 32 bytes) via your host's secret store. Back up the data directory before enabling idle cleanup.
+- This is a code-level review with regression tests. **No penetration test or external security audit has been performed**, and no certification is claimed.
+
 ## Tests and quality checks
 
 ```powershell
 cd backend
-python -m pytest -q
+python -m pytest -q          # 1126 tests at v1.1.0
 cd ..\frontend
-npm test
-npm run lint
-npm run build
+npm test                     # 20 Node unit tests (theme, AI status, recommendation state)
+npm run lint                 # oxlint: 0 errors (7 pre-existing warnings)
+npm run build                # production bundle
+npm run test:e2e             # jsdom UI check against a live local backend (not a real browser)
 ```
 
-The end-to-end UI check uses a live local backend and jsdom:
+The shell wrapper behind `test:e2e` is intended for Git Bash/WSL.
 
-```powershell
-cd frontend
-npm run test:e2e
-```
+### Real-browser E2E (headless Chromium)
 
-The shell wrapper is intended for Git Bash/WSL. On Windows PowerShell, run the built E2E harness as described in `frontend/e2e/run.mjs` after installing its jsdom test dependency. It is not a real-browser automation suite.
+`frontend/e2e/browser-e2e.cjs` drives the real built app in headless Chromium: login (wrong then correct password), upload, cleaning, EDA, pie chart create/explain/pin, dashboard, ML train and predict with a boolean feature, HTML and XLSX report downloads (filename, MIME, content), stale-model message, light/dark toggle and refresh persistence, and logout. It is deliberately outside `npm test` and CI so the project gains no new dependency; its header lists the exact setup (`puppeteer-core` + `@sparticuz/chromium` installed in a scratch directory, backend with login enabled, frontend built with `VITE_API_URL` and served by `vite preview`).
+
+`.github/workflows/ci.yml` runs the backend tests, frontend lint/test/build/e2e and `docker compose build` on every push and pull request. It has not yet been executed on GitHub.
+
+## Verification status
+
+Evidence for each line is in `VERIFICATION_REPORT_v1.1.0.md`.
+
+| Item | Status |
+|---|---|
+| Backend tests, frontend unit tests, lint, production build, jsdom e2e | PASS (Linux, Python 3.12, Node 22) |
+| Real-browser E2E in headless Chromium (login, upload, clean, charts incl. pie, ML, report downloads, theme, logout) | PASS 18/18 against a local backend and `vite preview` |
+| Live backend start, `/api/readyz`, backup/restore CLI round trip | PASS |
+| `docker compose build/up`, Dockerfiles, `nginx.conf`, report downloads through Nginx | **BLOCKED** (no Docker or Nginx in the test environment) |
+| GitHub Actions workflow run | **BLOCKED** (no repository access) |
+| Render deployment | **NOT TESTED** (instructions in `DEPLOYMENT_RUNBOOK.md` are unexecuted) |
+| Firefox/Safari, mobile, accessibility audit, load testing, penetration test | NOT TESTED |
 
 ## Deployment
 
@@ -162,12 +226,39 @@ The session cookie is `HttpOnly`, `Secure` and `SameSite=Strict`, and that is ne
 - `GET /api/auth/status`, `POST /api/auth/login`, and `POST /api/auth/logout` manage the optional single-operator session.
 - Other `/api/*` routes require a valid session when authentication is configured.
 - Upload, AI, ML training, and report-generation endpoints have rate limits.
+- `POST /api/dataset/train-model`, `POST /api/dataset/ml/predict` and `POST /api/dataset/ml/report` are the ML endpoints (see the example below).
+- `POST /api/dataset/dashboard/pin` and `POST /api/dataset/explain-chart` accept `chart_type` values `histogram`, `bar_chart`, `line_chart`, `scatter_plot`, `box_plot`, `heatmap` and `pie_chart`.
+
+### Example: train, predict and export a report
+
+Interactive API docs are served by FastAPI at `/docs` (operator-only when login is enabled). With authentication enabled, log in first (`POST /api/auth/login`) and send the session cookie on every call (`curl -c jar -b jar ...`).
+
+```bash
+B=http://127.0.0.1:8000/api/dataset
+# 1. upload -> returns dataset_id
+curl -s -F file=@data.csv $B/upload
+# 2. train (also caches the model for this dataset version)
+curl -s -X POST $B/train-model -H 'Content-Type: application/json' -d '{
+  "dataset_id":"<id>","task":"classification","target":"label",
+  "features":["x1","x2"],"model_type":"random_forest","test_size":0.2}'
+# 3. predict new rows (max 100; empty values are imputed; unknown columns are rejected)
+curl -s -X POST $B/ml/predict -H 'Content-Type: application/json' -d '{
+  "dataset_id":"<id>","rows":[{"x1":1.2,"x2":0.0}]}'
+# 4. download the evaluation report (format: html or xlsx)
+curl -s -X POST $B/ml/report -H 'Content-Type: application/json' -o report.xlsx -d '{
+  "dataset_id":"<id>","task":"classification","target":"label",
+  "features":["x1","x2"],"model_type":"random_forest","format":"xlsx"}'
+```
+
+`/ml/predict` returns 409 when no model has been trained for the dataset, or when the dataset changed (new version, undo, restore) after training; retrain and predict again. `/ml/report` re-runs the same deterministic evaluation and never modifies the dataset or the cached model. Rate limits: `train-model` and `ml/report` 5/min, `ml/predict` 30/min per client.
 
 ## Known limitations
 
 - Authentication is single-operator only; no user table, role system, or per-user datasets exist.
 - SQLite writes are local and the in-memory session cache is process-local; horizontal scaling is unsupported.
 - Pickle storage assumes a trusted, access-controlled data directory.
-- Production deployment, Docker image builds, live Ollama and real-browser E2E/accessibility verification have not been performed.
+- Docker Compose, the Dockerfiles, Nginx, the CI workflow and Render are unverified until run on a real host (see Verification status). Live Ollama and a penetration test were not performed.
 - Idle cleanup and dataset deletion are irreversible; schedule backups (`python -m app.core.backup`) before enabling cleanup.
-- ML rejects unsupported target/feature data types and reports associations; it does not establish causation.
+- ML rejects unsupported target/feature data types and reports associations; it does not establish causation. Training time grows with rows (about 12 s for a random forest on 50,000 rows in the test environment).
+- Trained models live in memory only (one per dataset, 20 datasets maximum), are not backed up and are lost on restart or any dataset change.
+- The theme toggle is in the workbench top bar only (not on the upload screen). Real-browser coverage is Chromium only.

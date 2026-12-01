@@ -3,7 +3,7 @@ import { Fragment } from "react";
 function cellColor(value) {
   if (value === null || value === undefined) return "bg-graphite-900";
   const intensity = Math.min(1, Math.abs(value));
-  return value >= 0 ? `rgba(79, 174, 140, ${0.15 + intensity * 0.65})` : `rgba(217, 105, 95, ${0.15 + intensity * 0.65})`;
+  return value >= 0 ? `rgb(var(--c-signal-green) / ${0.15 + intensity * 0.65})` : `rgb(var(--c-signal-red) / ${0.15 + intensity * 0.65})`;
 }
 
 export default function HeatmapView({ columns, matrix }) {

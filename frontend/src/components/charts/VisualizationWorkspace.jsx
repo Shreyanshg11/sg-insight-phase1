@@ -1,6 +1,7 @@
 import { useEffect, useState, useCallback } from "react";
 import { getChartRecommendations } from "../../api/client";
 import ChartRecommendationCard from "../charts/ChartRecommendationCard";
+import PieChartBuilder from "./PieChartBuilder";
 import LoadingState from "../ui/LoadingState";
 import ErrorState from "../ui/ErrorState";
 import EmptyState from "../ui/EmptyState";
@@ -34,11 +35,17 @@ export default function VisualizationWorkspace({ datasetId }) {
     return <ErrorState message={error} onRetry={refresh} />;
   }
   if (recommendations.length === 0) {
-    return <EmptyState message="No chart recommendations for this dataset yet." />;
+    return (
+      <div>
+        <PieChartBuilder datasetId={datasetId} />
+        <EmptyState message="No chart recommendations for this dataset yet." />
+      </div>
+    );
   }
 
   return (
     <div>
+      <PieChartBuilder datasetId={datasetId} />
       <p className="mb-3 font-mono text-xs uppercase tracking-wider text-ink-500">
         Recommended charts ({recommendations.length})
         <span className="ml-2 text-ink-700">— pin any of these to the Dashboard tab</span>

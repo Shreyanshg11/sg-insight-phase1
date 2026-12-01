@@ -2,6 +2,7 @@ from io import BytesIO
 import re
 from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import Response
+from app.core.export_safety import neutralize_formulas
 from app.core.session_store import store
 from app.models.schemas import (
     VersionListResponse, VersionSummary, VersionCompareResponse, RestoreVersionResponse
@@ -71,7 +72,7 @@ async def export_version(dataset_id: str, version_number: int, format: str = Que
                                    f"1..{session.version_number}.")
     if format not in {"csv", "xlsx"}:
         raise HTTPException(status_code=400, detail="Export format must be csv or xlsx.")
-    df = session.versions[version_number - 1]
+    df = neutralize_formulas(session.versions[version_number - 1])
     raw_base = session.filename.rsplit(".", 1)[0] if "." in session.filename else session.filename
     base_name = re.sub(r"[^A-Za-z0-9._-]+", "_", raw_base).strip("._") or "dataset"
     if format == "xlsx":

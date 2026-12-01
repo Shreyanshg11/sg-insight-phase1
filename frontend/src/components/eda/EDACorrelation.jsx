@@ -5,9 +5,9 @@ function cellColor(value) {
   const intensity = Math.min(1, Math.abs(value));
   if (value >= 0) {
     // signal-green tint, opacity scaled by strength
-    return `rgba(79, 174, 140, ${0.15 + intensity * 0.65})`;
+    return `rgb(var(--c-signal-green) / ${0.15 + intensity * 0.65})`;
   }
-  return `rgba(217, 105, 95, ${0.15 + intensity * 0.65})`;
+  return `rgb(var(--c-signal-red) / ${0.15 + intensity * 0.65})`;
 }
 
 export default function EDACorrelation({ data }) {

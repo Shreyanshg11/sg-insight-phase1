@@ -5,24 +5,24 @@ export default {
     extend: {
       colors: {
         graphite: {
-          950: "#0F1216",
-          900: "#14171C",
-          800: "#1C2028",
-          700: "#262B35",
-          600: "#2E343F",
-          border: "#2A2F3A",
+          950: "rgb(var(--c-graphite-950) / <alpha-value>)",
+          900: "rgb(var(--c-graphite-900) / <alpha-value>)",
+          800: "rgb(var(--c-graphite-800) / <alpha-value>)",
+          700: "rgb(var(--c-graphite-700) / <alpha-value>)",
+          600: "rgb(var(--c-graphite-600) / <alpha-value>)",
+          border: "rgb(var(--c-graphite-border) / <alpha-value>)",
         },
         ink: {
-          100: "#ECEAE5",
-          300: "#C7C9CE",
-          500: "#8B8F98",
-          700: "#858A93",
+          100: "rgb(var(--c-ink-100) / <alpha-value>)",
+          300: "rgb(var(--c-ink-300) / <alpha-value>)",
+          500: "rgb(var(--c-ink-500) / <alpha-value>)",
+          700: "rgb(var(--c-ink-700) / <alpha-value>)",
         },
         signal: {
-          amber: "#E8A33D",
-          amberDim: "#8A6428",
-          green: "#4FAE8C",
-          red: "#D9695F",
+          amber: "rgb(var(--c-signal-amber) / <alpha-value>)",
+          amberDim: "rgb(var(--c-signal-amberDim) / <alpha-value>)",
+          green: "rgb(var(--c-signal-green) / <alpha-value>)",
+          red: "rgb(var(--c-signal-red) / <alpha-value>)",
         },
       },
       fontFamily: {

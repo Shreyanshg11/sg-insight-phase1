@@ -15,10 +15,10 @@ function Scatter({ points }) {
 
   return (
     <svg viewBox={`0 0 ${width} ${height}`} className="w-full max-w-xl rounded border border-graphite-border bg-graphite-900">
-      <line x1={pad} y1={height - pad} x2={width - pad} y2={height - pad} stroke="#2A2F3A" />
-      <line x1={pad} y1={pad} x2={pad} y2={height - pad} stroke="#2A2F3A" />
+      <line x1={pad} y1={height - pad} x2={width - pad} y2={height - pad} stroke="rgb(var(--c-graphite-border))" />
+      <line x1={pad} y1={pad} x2={pad} y2={height - pad} stroke="rgb(var(--c-graphite-border))" />
       {points.map((p, i) => (
-        <circle key={i} cx={scaleX(p.x)} cy={scaleY(p.y)} r={2.5} fill="#E8A33D" fillOpacity={0.6} />
+        <circle key={i} cx={scaleX(p.x)} cy={scaleY(p.y)} r={2.5} fill="rgb(var(--c-signal-amber))" fillOpacity={0.6} />
       ))}
     </svg>
   );

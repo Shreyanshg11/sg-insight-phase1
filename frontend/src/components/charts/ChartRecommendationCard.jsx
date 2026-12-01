@@ -42,14 +42,14 @@ export default function ChartRecommendationCard({ datasetId, rec, onDrillDown })
           <p className="font-display text-sm text-ink-100">{rec.title}</p>
           <p className="mt-1 text-xs text-ink-300">{rec.reason}</p>
         </div>
-        <ConfidenceMeter confidence={rec.confidence} />
+        {rec.confidence != null && <ConfidenceMeter confidence={rec.confidence} />}
       </div>
 
       <div className="mt-3">
         <ChartRenderer chartType={rec.chart_type} data={rec.data} trend={rec.trend} columns={rec.columns} onDrillDown={onDrillDown} />
       </div>
 
-      {rec.alternative_chart_types.length > 0 && (
+      {rec.alternative_chart_types?.length > 0 && (
         <p className="mt-2 font-mono text-[11px] text-ink-700">
           Alternatives considered: {rec.alternative_chart_types.join(" · ")}
         </p>

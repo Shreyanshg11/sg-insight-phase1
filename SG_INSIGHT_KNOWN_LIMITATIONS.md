@@ -1,3 +1,5 @@
+> **v1.1.0 note:** this document is a historical record from the v1.0.0 release. The current guidance is in the Known limitations section of README.md; where they differ, the newer documents apply.
+
 # SG-Insight — Known Limitations and Release Blockers
 
 **As of 2026-11-22.** These constraints must be considered before release. They are not claims that the application has been deployed or validated in production.

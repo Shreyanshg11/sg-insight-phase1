@@ -9,11 +9,11 @@ export default function LineChartView({ buckets, trend }) {
   return (
     <div>
       <svg viewBox={`0 0 ${width} ${height}`} className="w-full max-w-xl rounded border border-graphite-border bg-graphite-900">
-        <line x1={pad} y1={height - pad} x2={width - pad} y2={height - pad} stroke="#2A2F3A" />
-        <line x1={pad} y1={pad} x2={pad} y2={height - pad} stroke="#2A2F3A" />
-        <polyline points={points} fill="none" stroke="#E8A33D" strokeWidth={2} />
+        <line x1={pad} y1={height - pad} x2={width - pad} y2={height - pad} stroke="rgb(var(--c-graphite-border))" />
+        <line x1={pad} y1={pad} x2={pad} y2={height - pad} stroke="rgb(var(--c-graphite-border))" />
+        <polyline points={points} fill="none" stroke="rgb(var(--c-signal-amber))" strokeWidth={2} />
         {buckets.map((b, i) => (
-          <circle key={i} cx={pad + i * stepX} cy={scaleY(b.count)} r={2.5} fill="#E8A33D" />
+          <circle key={i} cx={pad + i * stepX} cy={scaleY(b.count)} r={2.5} fill="rgb(var(--c-signal-amber))" />
         ))}
       </svg>
       {trend && (

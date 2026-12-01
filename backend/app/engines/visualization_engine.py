@@ -137,9 +137,23 @@ def _build_heatmap(df: pd.DataFrame, columns: list[str]) -> dict:
             "summary_stats": {"top_pairs": corr["top_pairs"]}, "outlier_indices": [], "trend": None}
 
 
+def _build_pie_chart(df: pd.DataFrame, columns: list[str]) -> dict:
+    """Share-of-total for a low-cardinality categorical column (counts from real data)."""
+    col = columns[0]
+    cat = compute_category_analysis(df, col)
+    if cat["unique_count"] > 8:
+        raise ValueError("Pie/donut charts need 8 or fewer categories; use a bar chart instead.")
+    total = sum(c["count"] for c in cat["categories"]) or 1
+    slices = [{"label": c["value"], "count": c["count"], "pct": round(100 * c["count"] / total, 2)}
+              for c in cat["categories"]]
+    return {"data": {"slices": slices}, "summary_stats": {"unique_count": cat["unique_count"], "total": total},
+            "outlier_indices": [], "trend": None}
+
+
 _BUILDERS = {
     "histogram": _build_histogram, "bar_chart": _build_bar_chart, "line_chart": _build_line_chart,
     "scatter_plot": _build_scatter_plot, "box_plot": _build_box_plot, "heatmap": _build_heatmap,
+    "pie_chart": _build_pie_chart,
 }
 
 
@@ -296,5 +310,12 @@ def explain_chart(df: pd.DataFrame, chart_type: str, columns: list[str]) -> str:
                    f"'{strongest['column_b']}' at {strongest['correlation']} ({strongest['strength']})."
                    if strongest else "No numeric pairs were available to correlate.")
                 + f" {data['note']}")
+
+    if chart_type == "pie_chart":
+        top = max(data["slices"], key=lambda sl: sl["count"], default=None)
+        return (f"This donut chart shows each of {stats_['unique_count']} value(s) of '{columns[0]}' as a share of "
+                f"{stats_['total']} non-missing row(s). "
+                + (f"'{top['label']}' is the largest slice at {top['pct']}%." if top else "")
+                + " Slice sizes are hard to compare precisely; a bar chart ranks them more accurately.")
 
     raise ValueError(f"Unknown chart_type: {chart_type}")

@@ -129,3 +129,14 @@ def test_authenticated_write_still_rejects_unapproved_origin(configured_auth):
             "/api/auth/logout", headers={"Origin": "https://attacker.example"}
         )
     assert response.status_code == 403
+
+
+def test_new_ml_endpoints_require_login(configured_auth):
+    body = {"dataset_id": "x", "rows": [{"a": 1}]}
+    report = {"dataset_id": "x", "task": "classification", "target": "t", "features": ["a"],
+              "model_type": "random_forest", "format": "html"}
+    with TestClient(app) as client:
+        assert client.post("/api/dataset/ml/predict", json=body).status_code == 401
+        assert client.post("/api/dataset/ml/report", json=report).status_code == 401
+        assert client.post("/api/auth/login", json={"password": "Correct-horse-battery-42!"}).status_code == 200
+        assert client.post("/api/dataset/ml/predict", json=body).status_code == 404   # authenticated: reaches the handler

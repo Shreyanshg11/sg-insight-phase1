@@ -39,6 +39,17 @@ async def explain_chart_endpoint(req: ExplainChartRequest):
     return ExplainChartResponse(dataset_id=req.dataset_id, explanation=explanation)
 
 
+@router.post("/chart-preview")
+async def chart_preview(req: ExplainChartRequest):
+    """Build one user-chosen chart (any supported chart_type) without pinning it. Read-only; same validation as pinning."""
+    session = _get_session(req.dataset_id)
+    try:
+        built = build_chart(session.current, req.chart_type, req.columns)
+    except (ValueError, KeyError, IndexError) as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    return {"dataset_id": req.dataset_id, "chart_type": req.chart_type, "columns": req.columns, **built}
+
+
 @router.post("/dashboard/pin", response_model=DashboardResponse)
 async def pin_chart(req: PinChartRequest):
     """

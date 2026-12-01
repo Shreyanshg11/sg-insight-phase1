@@ -26,7 +26,7 @@ MAX_SESSION_MEMORY_BYTES = int(os.getenv("SG_INSIGHT_MAX_SESSION_MEMORY_MB", "76
 class DatasetResourceLimitError(ValueError):
     """A dataset session would exceed configured memory/history limits."""
 
-from app.core import persistence
+from app.core import model_cache, persistence
 
 # Small stopword list for pulling candidate "topic" words out of a free-text
 # investigation goal (e.g. "find why revenue dropped" -> {"revenue", "dropped"}).
@@ -187,6 +187,7 @@ class SessionStore:
             return False
         self._sessions.pop(dataset_id, None)
         self._last_touch.pop(dataset_id, None)
+        model_cache.pop(dataset_id)
         persistence.delete_session(dataset_id)
         return True
 
@@ -207,6 +208,7 @@ class SessionStore:
         for d in doomed:
             self._sessions.pop(d, None)
             self._last_touch.pop(d, None)
+            model_cache.pop(d)
             if persistence.delete_session(d):
                 removed += 1
         return removed
