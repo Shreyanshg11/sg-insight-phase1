@@ -30,7 +30,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, ".")
-from tests.test_recommendation_lifecycle import make_df
+from tests.sample_data import make_df
 
 work = Path(os.environ["E2E_WORK"])
 work.mkdir(parents=True, exist_ok=True)
