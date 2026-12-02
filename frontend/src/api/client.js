@@ -402,3 +402,36 @@ export async function trainModel(payload) {
   });
   return handle(res);
 }
+
+export async function mlPredict(payload) {
+  const res = await apiFetch(`${BASE_URL}/api/dataset/ml/predict`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  return handle(res);
+}
+
+/** Returns { blob, filename } for an HTML or XLSX evaluation report (format: "html" | "xlsx"). */
+export async function mlReport(payload) {
+  const res = await apiFetch(`${BASE_URL}/api/dataset/ml/report`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) {
+    let detail = res.statusText;
+    try { detail = (await res.json()).detail || detail; } catch (_) { /* non-JSON error body */ }
+    throw new Error(detail);
+  }
+  return { blob: await res.blob(), filename: `ml_evaluation_report.${payload.format === "xlsx" ? "xlsx" : "html"}` };
+}
+
+export async function chartPreview(payload) {
+  const res = await apiFetch(`${BASE_URL}/api/dataset/chart-preview`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  return handle(res);
+}

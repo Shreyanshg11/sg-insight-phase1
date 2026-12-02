@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { useOperatorAuth } from "../authContext";
+import ThemeToggle from "./ThemeToggle";
 
 function Badge({ children, tone = "default" }) {
   const tones = {
@@ -63,6 +64,7 @@ export default function TopBar({
         <Badge>v{currentVersion ?? 1}</Badge>
         {qualityScore != null && <Badge tone={scoreTone}>quality {qualityScore}</Badge>}
         {warningCount > 0 && <Badge tone="amber">{warningCount} warning{warningCount !== 1 ? "s" : ""}</Badge>}
+        <ThemeToggle />
         <button
           onClick={onUndo}
           disabled={!canUndo}

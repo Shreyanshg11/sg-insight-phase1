@@ -46,7 +46,7 @@ try {
   const modulePath = existsSync(path.join(availableDeps, "esbuild")) ? availableDeps : tempDeps;
   env.NODE_PATH = [modulePath, process.env.NODE_PATH].filter(Boolean).join(path.delimiter);
   mkdirSync(path.join(work, "data"), { recursive: true });
-  run(python, ["-c", "import sys; sys.path.insert(0, '.'); from tests.test_recommendation_lifecycle import make_df; import os; make_df().to_csv(os.path.join(os.environ['E2E_WORK'], 'data.csv'), index=False)"], { cwd: backendDir, env });
+  run(python, ["-c", "import sys; sys.path.insert(0, '.'); from tests.sample_data import make_df; import os; make_df().to_csv(os.path.join(os.environ['E2E_WORK'], 'data.csv'), index=False)"], { cwd: backendDir, env });
   run(process.execPath, ["build.mjs"], { cwd: e2eDir, env });
   backendLog = createWriteStream(path.join(work, "backend.log"));
   server = spawn(python, ["-m", "uvicorn", "app.main:app", "--host", "127.0.0.1", "--port", String(port), "--log-level", "warning"], { cwd: backendDir, env, stdio: ["ignore", "pipe", "pipe"], windowsHide: true });

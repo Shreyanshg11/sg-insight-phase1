@@ -96,6 +96,8 @@ def recommend_models(df: pd.DataFrame) -> list[dict]:
         s = df[col]
         if pd.api.types.is_numeric_dtype(s) and not pd.api.types.is_bool_dtype(s):
             features.append(col)
+        elif pd.api.types.is_bool_dtype(s):
+            features.append(col)
         elif pd.api.types.is_object_dtype(s) or pd.api.types.is_string_dtype(s) or pd.api.types.is_categorical_dtype(s):
             if s.nunique(dropna=True) <= MAX_CATEGORY_LEVELS:
                 features.append(col)
@@ -123,6 +125,30 @@ def recommend_models(df: pd.DataFrame) -> list[dict]:
     return result
 
 
+def _is_boolean_series(series: pd.Series) -> bool:
+    if pd.api.types.is_bool_dtype(series):
+        return True
+    if pd.api.types.is_object_dtype(series):
+        values = series.dropna()
+        return len(values) > 0 and all(isinstance(v, (bool, np.bool_)) for v in values)
+    return False
+
+
+_TRUE, _FALSE = {"true", "1", "1.0"}, {"false", "0", "0.0"}
+
+
+def _boolean_text(value, column: str):
+    """Normalise one user-supplied boolean (True/False, 'true'/'false', 1/0) to 'true'/'false'."""
+    if isinstance(value, (bool, np.bool_)):
+        return str(bool(value)).lower()
+    text = str(value).strip().lower()
+    if text in _TRUE:
+        return "true"
+    if text in _FALSE:
+        return "false"
+    raise ValueError(f"Column '{column}' must be true or false; got {value!r}.")
+
+
 def _json_value(value):
     if value is None or pd.isna(value):
         return None
@@ -139,7 +165,7 @@ def _json_value(value):
 
 
 def train_model(df: pd.DataFrame, task: str, target: str, features: list[str], model_type: str,
-                test_size: float = 0.2) -> dict:
+                test_size: float = 0.2, return_model: bool = False):
     if task not in MODEL_TYPES:
         raise ValueError("Task must be classification or regression.")
     if model_type not in MODEL_TYPES[task]:
@@ -183,6 +209,12 @@ def train_model(df: pd.DataFrame, task: str, target: str, features: list[str], m
         id_note = _identifier_note(col, candidate)
         if id_note:
             warnings.append(id_note)
+
+    # Boolean features (bool, nullable boolean, or object columns holding only True/False + blanks) are encoded as
+    # the strings "true"/"false" so training and prediction share one representation; missing stays missing.
+    bool_cols = [c for c in features if _is_boolean_series(frame[c])]
+    for col in bool_cols:
+        frame[col] = frame[col].map(lambda v: np.nan if pd.isna(v) else str(bool(v)).lower()).astype(object)
 
     numeric, categorical = [], []
     for col in features:
@@ -302,11 +334,12 @@ def train_model(df: pd.DataFrame, task: str, target: str, features: list[str], m
         "row_index": int(idx) if isinstance(idx, (int, np.integer)) else str(idx),
         "actual": _json_value(actual), "predicted": _json_value(predicted),
     } for idx, actual, predicted in list(zip(test_indices, y_test, predictions))[:25]]
-    return {
+    outcome = {
         "task": task, "target": target, "features": list(features), "model_type": model_type,
         "metrics": metrics, "cross_validation": cross_validation,
         "train_rows": len(X_train), "test_rows": len(X_test),
         "feature_importance": importance, "predictions": output_predictions,
+        "feature_schema": _feature_schema(X_train, numeric),
         "limitations": [
             "Metrics are from one deterministic holdout split and can vary with a different sample or split.",
             "Imputation and encoding were fitted on training rows only; this reduces leakage but does not remove leakage from the source columns.",
@@ -315,6 +348,10 @@ def train_model(df: pd.DataFrame, task: str, target: str, features: list[str], m
             *warnings,
         ],
     }
+    if return_model:
+        return outcome, {"pipeline": pipeline, "features": list(features), "task": task, "target": target,
+                         "numeric": list(numeric), "boolean": bool_cols}
+    return outcome
 
 
 def _cross_validate(pipeline, X_train, y_train, task: str) -> dict | None:
@@ -329,3 +366,57 @@ def _cross_validate(pipeline, X_train, y_train, task: str) -> dict | None:
     except ValueError:
         return None
     return {"metric": metric, "folds": CV_FOLDS, "mean": round(float(scores.mean()), 4), "std": round(float(scores.std()), 4)}
+
+
+MAX_PREDICT_ROWS = 100
+
+
+def _feature_schema(X: pd.DataFrame, numeric: list[str]) -> list[dict]:
+    """Describe each training feature so a client can build a prediction form."""
+    schema = []
+    for col in X.columns:
+        values = X[col].dropna()
+        if col in numeric:
+            schema.append({"name": col, "type": "numeric",
+                           "min": float(values.min()) if len(values) else None,
+                           "max": float(values.max()) if len(values) else None})
+        else:
+            options = sorted(map(str, values.unique()))[:MAX_CATEGORY_LEVELS]
+            schema.append({"name": col, "type": "categorical", "options": options})
+    return schema
+
+
+def predict_rows(model: dict, rows: list[dict]) -> dict:
+    """Predict for user-supplied rows with a model returned by train_model(return_model=True).
+    Missing values are imputed exactly as in training; unknown columns or non-numeric text in a
+    numeric column are rejected rather than silently guessed."""
+    if not rows:
+        raise ValueError("Provide at least one row.")
+    if len(rows) > MAX_PREDICT_ROWS:
+        raise ValueError(f"At most {MAX_PREDICT_ROWS} rows per request.")
+    features = model["features"]
+    unknown = sorted({key for row in rows for key in row} - set(features))
+    if unknown:
+        raise ValueError(f"Unknown feature columns: {unknown}. Expected: {features}")
+    X = pd.DataFrame(rows).reindex(columns=features).replace("", np.nan)
+    for col in model["numeric"]:
+        coerced = pd.to_numeric(X[col], errors="coerce")
+        bad = X[col].notna() & coerced.isna()
+        if bad.any():
+            raise ValueError(f"Column '{col}' must be numeric; got {X.loc[bad, col].iloc[0]!r}.")
+        X[col] = coerced
+    for col in model.get("boolean", []):
+        X[col] = X[col].map(lambda v: np.nan if pd.isna(v) else _boolean_text(v, col)).astype(object)
+    if X.isna().all(axis=1).any():
+        raise ValueError("Every row needs at least one feature value.")
+    pipeline = model["pipeline"]
+    predicted = pipeline.predict(X)
+    classification = model["task"] == "classification"
+    proba = pipeline.predict_proba(X) if classification and hasattr(pipeline, "predict_proba") else None
+    items = []
+    for i, value in enumerate(predicted):
+        item = {"predicted": _json_value(value) if classification else round(float(value), 4)}
+        if proba is not None:
+            item["probability"] = round(float(proba[i].max()), 4)
+        items.append(item)
+    return {"task": model["task"], "target": model["target"], "features": features, "predictions": items}

@@ -1,9 +1,17 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { getMLRecommendations, trainModel } from "../../api/client";
+import { getMLRecommendations, mlReport, trainModel } from "../../api/client";
 import ErrorState from "../ui/ErrorState";
 import LoadingState from "../ui/LoadingState";
 import EmptyState from "../ui/EmptyState";
 import ResultView from "../analysis/ResultView";
+import PredictPanel from "./PredictPanel";
+
+function download({ blob, filename }) {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url; a.download = filename; a.click();
+  URL.revokeObjectURL(url);
+}
 
 const MODEL_OPTIONS = {
   classification: ["random_forest", "logistic_regression"],
@@ -20,6 +28,7 @@ export default function MLWorkspace({ datasetId, onModelCompleted }) {
   const [result, setResult] = useState(null);
   const [loading, setLoading] = useState(true);
   const [training, setTraining] = useState(false);
+  const [exporting, setExporting] = useState(false);
   const [error, setError] = useState(null);
 
   const refresh = useCallback(async () => {
@@ -92,6 +101,21 @@ export default function MLWorkspace({ datasetId, onModelCompleted }) {
       setError(e.message);
     } finally {
       setTraining(false);
+    }
+  };
+
+  const exportReport = async (format) => {
+    setExporting(true);
+    setError(null);
+    try {
+      download(await mlReport({
+        dataset_id: datasetId, task, target, features: selectedFeatures, model_type: modelType,
+        test_size: Number(testSize), format,
+      }));
+    } catch (e) {
+      setError(e.message);
+    } finally {
+      setExporting(false);
     }
   };
 
@@ -169,7 +193,19 @@ export default function MLWorkspace({ datasetId, onModelCompleted }) {
           <ul className="list-inside list-disc space-y-1 text-[11px] text-signal-amber/80">
             {result.limitations.map((item) => <li key={item}>{item}</li>)}
           </ul>
+          <div className="flex flex-wrap gap-2 border-t border-graphite-border pt-3">
+            {["html", "xlsx"].map((format) => (
+              <button key={format} onClick={() => exportReport(format)} disabled={exporting}
+                className="rounded border border-graphite-border px-3 py-1 font-mono text-xs text-ink-300 hover:bg-graphite-700 disabled:opacity-50">
+                {exporting ? "Preparing…" : `Download ${format.toUpperCase()} report`}
+              </button>
+            ))}
+          </div>
         </div>}
+        {result?.feature_schema?.length > 0 && (
+          <PredictPanel key={`${result.target}:${result.model_type}:${result.train_rows}`}
+            datasetId={datasetId} schema={result.feature_schema} target={result.target} />
+        )}
       </section>
     </div>
   );

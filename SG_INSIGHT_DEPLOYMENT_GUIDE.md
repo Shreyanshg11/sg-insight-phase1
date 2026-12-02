@@ -1,3 +1,5 @@
+> **v1.1.0 note:** this document is a historical record from the v1.0.0 release. The current guidance is in README.md and DEPLOYMENT_RUNBOOK.md; where they differ, the newer documents apply.
+
 # SG-Insight v1.0.0 — Deployment Guide
 
 This guide describes the deployment checks and configuration required before release. Current release status is **NOT READY**; follow the final checklist and do not treat these steps as evidence that a deployment has been performed.

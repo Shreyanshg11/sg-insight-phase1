@@ -10,7 +10,7 @@ from slowapi import _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
 from app.core.rate_limit import limiter, validate_proxy_config
 from app.core.auth import auth_enabled, valid_session, COOKIE_NAME, router as auth_router, _secret
-from app.routers import upload, profiling, cleaning, health, versioning, feature_engineering, eda, analysis, visualization, report, copilot, filtering, samples, ollama, recommendations, lifecycle
+from app.routers import upload, profiling, cleaning, health, versioning, feature_engineering, eda, analysis, visualization, report, copilot, filtering, samples, ollama, recommendations, ml, lifecycle
 
 logging.basicConfig(level=os.environ.get("LOG_LEVEL", "INFO").upper(),
                     format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -56,7 +56,7 @@ app = FastAPI(
     title="SG-Insight API",
     description="AI-assisted data analytics workbench â€” backend for upload, profiling, "
                 "and human-confirmed cleaning actions (Phase 1).",
-    version="1.0.0",
+    version="1.1.0",
 )
 
 
@@ -151,7 +151,9 @@ app.add_middleware(
 @app.middleware("http")
 async def require_operator_session(request, call_next):
     path = request.url.path
-    if request.method != "OPTIONS" and path.startswith("/api/") and path not in {"/api/auth/status", "/api/auth/login", "/api/healthz", "/api/readyz"} and auth_enabled():
+    # The interactive API docs / schema describe every endpoint; they are operator-only whenever login is on.
+    protected_docs = path in {"/docs", "/redoc", "/openapi.json", "/docs/oauth2-redirect"}
+    if request.method != "OPTIONS" and (path.startswith("/api/") or protected_docs) and path not in {"/api/auth/status", "/api/auth/login", "/api/healthz", "/api/readyz"} and auth_enabled():
         if not valid_session(request.cookies.get(COOKIE_NAME)):
             from fastapi.responses import JSONResponse
             return JSONResponse(status_code=401, content={"detail": "Authentication required."})
@@ -186,6 +188,7 @@ app.include_router(filtering.router)
 app.include_router(samples.router)
 app.include_router(ollama.router)
 app.include_router(recommendations.router)
+app.include_router(ml.router)
 app.include_router(lifecycle.router)
 app.include_router(auth_router)
 

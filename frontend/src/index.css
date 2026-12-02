@@ -4,6 +4,45 @@
 @tailwind components;
 @tailwind utilities;
 
+:root {
+  --c-graphite-950: 15 18 22;
+  --c-graphite-900: 20 23 28;
+  --c-graphite-800: 28 32 40;
+  --c-graphite-700: 38 43 53;
+  --c-graphite-600: 46 52 63;
+  --c-graphite-border: 42 47 58;
+  --c-ink-100: 236 234 229;
+  --c-ink-300: 199 201 206;
+  --c-ink-500: 139 143 152;
+  --c-ink-700: 90 95 104;
+  --c-signal-amber: 232 163 61;
+  --c-signal-amberDim: 138 100 40;
+  --c-signal-green: 79 174 140;
+  --c-signal-red: 217 105 95;
+  --c-chart-1: 79 142 247; --c-chart-2: 52 211 153; --c-chart-3: 251 191 36; --c-chart-4: 248 113 113;
+  --c-chart-5: 167 139 250; --c-chart-6: 34 211 238; --c-chart-7: 251 146 60; --c-chart-8: 148 163 184;
+  color-scheme: dark;
+}
+:root[data-theme="light"] {
+  --c-graphite-950: 246 247 249;
+  --c-graphite-900: 255 255 255;
+  --c-graphite-800: 238 240 244;
+  --c-graphite-700: 226 229 235;
+  --c-graphite-600: 212 216 224;
+  --c-graphite-border: 208 213 222;
+  --c-ink-100: 20 24 31;
+  --c-ink-300: 52 58 70;
+  --c-ink-500: 92 98 112;
+  --c-ink-700: 130 136 150;
+  --c-signal-amber: 176 108 10;
+  --c-signal-amberDim: 214 170 100;
+  --c-signal-green: 28 122 92;
+  --c-signal-red: 188 56 44;
+  --c-chart-1: 37 99 235; --c-chart-2: 5 150 105; --c-chart-3: 180 120 0; --c-chart-4: 220 38 38;
+  --c-chart-5: 124 58 237; --c-chart-6: 14 116 144; --c-chart-7: 194 65 12; --c-chart-8: 71 85 105;
+  color-scheme: light;
+}
+
 html, body, #root {
   height: 100%;
 }
@@ -18,7 +57,7 @@ body {
 
 /* Focus visibility kept deliberately strong — this is a data tool, not a marketing page */
 :focus-visible {
-  outline: 2px solid #E8A33D;
+  outline: 2px solid rgb(var(--c-signal-amber));
   outline-offset: 2px;
 }
 

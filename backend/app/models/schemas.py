@@ -492,6 +492,7 @@ class TrainModelResponse(BaseModel):
     test_rows: int
     feature_importance: List[Dict[str, Any]] = []
     predictions: List[Dict[str, Any]] = []
+    feature_schema: List[Dict[str, Any]] = []
     limitations: List[str] = []
 
 
@@ -721,3 +722,12 @@ class CopilotDismissActionResponse(BaseModel):
     dataset_id: str
     proposal_id: str
     status: str
+
+
+class PredictRequest(BaseModel):
+    dataset_id: str
+    rows: List[Dict[str, Any]]
+
+
+class MLReportRequest(TrainModelRequest):
+    format: str = "html"

@@ -8,6 +8,7 @@ from app.models.schemas import (
 from app.engines.analysis_engine import recommend_analyses, run_analysis
 from app.engines.ai_engine import generate_insight, generate_dataset_intelligence
 from app.engines.eda_engine import profile_dataset
+from app.core import model_cache
 from app.engines.ml_engine import recommend_models as recommend_ml_models, train_model
 from app.models.schemas import TrainModelRequest, TrainModelResponse, ModelRecommendationResponse
 
@@ -36,11 +37,15 @@ def train_model_endpoint(request: Request, req: TrainModelRequest):
     """Fit and evaluate a supervised model without modifying the dataset."""
     session = _get_session(req.dataset_id)
     try:
-        outcome = train_model(
+        outcome, model = train_model(
             session.current, req.task, req.target, req.features, req.model_type, req.test_size,
+            return_model=True,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
+    # Kept in memory only, bound to this dataset version, so /ml/predict can use it.
+    model_cache.put(req.dataset_id, session.version_number, model, frame=session.current, result=outcome,
+                    params=(req.task, req.target, tuple(req.features), req.model_type, req.test_size))
     return TrainModelResponse(dataset_id=req.dataset_id, **outcome)
 
 

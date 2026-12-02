@@ -1,6 +1,7 @@
 import BarChart from "../eda/BarChart";
 import LineChartView from "./LineChartView";
 import ScatterPlotView from "./ScatterPlotView";
+import PieChartView from "./PieChartView";
 import BoxPlotView from "./BoxPlotView";
 import HeatmapView from "./HeatmapView";
 
@@ -40,6 +41,8 @@ export default function ChartRenderer({ chartType, data, trend, columns, onDrill
           onGroupClick={onDrillDown && columns?.[0] ? (g) => onDrillDown({ column: columns[0], op: "eq", value: g.category }) : undefined}
         />
       );
+    case "pie_chart":
+      return <PieChartView slices={data.slices} />;
     case "heatmap":
       return <HeatmapView columns={data.columns} matrix={data.matrix} />;
     default:

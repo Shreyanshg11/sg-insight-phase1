@@ -17,6 +17,7 @@ that didn't come from a real computation somewhere else in the app.
 content, only about how it's laid out.
 """
 import io
+from html import escape as html_escape
 from datetime import datetime, timezone
 from typing import Optional
 
@@ -468,7 +469,7 @@ def _html_bars(bars: list[dict], label_key: str, count_key: str) -> str:
     rows = []
     for b in bars:
         pct = max(2, round(b[count_key] / max_count * 100, 1))
-        rows.append(f'<div class="bar-row"><span class="bar-label">{b[label_key]}</span>'
+        rows.append(f'<div class="bar-row"><span class="bar-label">{html_escape(str(b[label_key]))}</span>'
                      f'<div class="bar-track"><div class="bar-fill" style="width:{pct}%"></div></div>'
                      f'<span class="bar-count">{b[count_key]}</span></div>')
     return "".join(rows)
@@ -605,9 +606,33 @@ def _html_chart(chart: dict) -> str:
 
 
 
+def _escape_tree(value):
+    """HTML-escape every string in a nested structure (report content comes from user-supplied data)."""
+    if isinstance(value, str):
+        return html_escape(value, quote=True)
+    if isinstance(value, dict):
+        return {k: _escape_tree(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_escape_tree(v) for v in value]
+    return value
+
+
+def _escape_report_data(data: dict) -> dict:
+    """Escape everything except each chart's raw plot data, which the SVG helpers escape themselves."""
+    out = {}
+    for key, val in data.items():
+        if key == "visualizations":
+            out[key] = [{**c, **{f: _escape_tree(c[f]) for f in ("title", "explanation", "error") if isinstance(c.get(f), str)}}
+                        for c in val]
+        else:
+            out[key] = _escape_tree(val)
+    return out
+
+
 def render_html(data: dict, section_order: list[str] | None = None) -> str:
     """See render_markdown's docstring — same section_order contract, same
     dict-of-independent-chunks construction to keep skip-a-section safe."""
+    data = _escape_report_data(data)
     ov, q, al, eda, rec = (data["dataset_overview"], data["quality_report"], data["action_log"],
                             data["eda_findings"], data["recommendations"])
 
@@ -925,9 +950,9 @@ def render_pdf(data: dict, section_order: list[str] | None = None) -> bytes:
         eda = data["eda_findings"]
         return [
             Paragraph("EDA Findings", h2),
-            Paragraph(f"Numeric: {', '.join(eda['numeric_columns']) or '(none)'}<br/>"
-                      f"Categorical: {', '.join(eda['categorical_columns']) or '(none)'}<br/>"
-                      f"Date: {', '.join(eda['date_columns']) or '(none)'}", body),
+            Paragraph(f"Numeric: {_pdf_esc(', '.join(eda['numeric_columns'])) or '(none)'}<br/>"
+                      f"Categorical: {_pdf_esc(', '.join(eda['categorical_columns'])) or '(none)'}<br/>"
+                      f"Date: {_pdf_esc(', '.join(eda['date_columns'])) or '(none)'}", body),
             Spacer(1, 6),
             table(["Column A", "Column B", "Correlation", "Strength"],
                   [[p["column_a"], p["column_b"], p["correlation"], p["strength"]] for p in eda["top_correlations"]]),
@@ -938,7 +963,7 @@ def render_pdf(data: dict, section_order: list[str] | None = None) -> bytes:
         if not data["deep_analysis"]:
             out.append(Paragraph("<i>No analyses were included in this report.</i>", body))
         for a in data["deep_analysis"]:
-            out.append(Paragraph(f"{_pdf_esc(a['analysis_type'])} ({', '.join(a['columns'])})", h3))
+            out.append(Paragraph(f"{_pdf_esc(a['analysis_type'])} ({_pdf_esc(', '.join(a['columns']))})", h3))
             out.append(Paragraph(_pdf_esc(a["summary"]), body))
             if a["limitations"]:
                 out.append(Paragraph("Limitations: " + _pdf_esc("; ".join(a["limitations"])), meta))
