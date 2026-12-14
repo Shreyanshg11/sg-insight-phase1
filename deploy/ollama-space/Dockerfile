@@ -7,6 +7,12 @@ ENV OLLAMA_HOST=0.0.0.0:7860 \
     OLLAMA_MAX_LOADED_MODELS=1 \
     OLLAMA_MODEL=qwen2.5:3b
 COPY entrypoint.sh /entrypoint.sh
-RUN chmod +x /entrypoint.sh
+RUN groupadd --system --gid 10001 ollama \
+    && useradd --system --uid 10001 --gid ollama --home-dir /home/ollama --create-home ollama \
+    && mkdir -p /tmp/ollama \
+    && chown -R ollama:ollama /tmp/ollama /home/ollama \
+    && chmod 0555 /entrypoint.sh
+ENV HOME=/home/ollama
 EXPOSE 7860
+USER 10001:10001
 ENTRYPOINT ["/entrypoint.sh"]

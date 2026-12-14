@@ -1,6 +1,9 @@
 // Unset (undefined) -> local dev backend. Empty string -> same-origin (backend serves the UI, or nginx proxies /api).
 const _apiUrl = import.meta.env.VITE_API_URL;
-const BASE_URL = (_apiUrl === undefined ? "http://localhost:8000" : _apiUrl).replace(/\/+$/, "");
+const configuredApiUrl = _apiUrl === undefined ? "http://localhost:8000" : _apiUrl;
+let apiUrlEnd = configuredApiUrl.length;
+while (apiUrlEnd > 0 && configuredApiUrl.charCodeAt(apiUrlEnd - 1) === 47) apiUrlEnd -= 1;
+const BASE_URL = configuredApiUrl.slice(0, apiUrlEnd);
 const apiFetch = (input, init = {}) => fetch(input, { credentials: "include", ...init });
 
 export async function getAuthStatus() {
