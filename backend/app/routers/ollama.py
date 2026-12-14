@@ -1,10 +1,11 @@
-﻿import httpx
+import httpx
 from fastapi import APIRouter
 
 from app.engines import llm_client
 from app.engines.ollama_client import (
     OLLAMA_BASE_URL,
     OLLAMA_MODEL,
+    auth_headers,
 )
 
 router = APIRouter(prefix="/api/ai", tags=["local-ai"])
@@ -12,8 +13,8 @@ router = APIRouter(prefix="/api/ai", tags=["local-ai"])
 
 async def _ollama_status() -> dict:
     try:
-        async with httpx.AsyncClient(timeout=5.0) as client:
-            response = await client.get(f"{OLLAMA_BASE_URL}/api/tags")
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            response = await client.get(f"{OLLAMA_BASE_URL}/api/tags", headers=auth_headers())
             response.raise_for_status()
             data = response.json()
 
@@ -35,6 +36,14 @@ async def _ollama_status() -> dict:
             "model_available": model_available,
             "status": "ready" if model_available else "model_missing",
         }
+
+    except httpx.HTTPStatusError as exc:
+        if exc.response.status_code in (401, 403):
+            msg, state = "The Ollama host rejected the access token. Check OLLAMA_API_KEY.", "misconfigured"
+        else:
+            msg, state = "The Ollama host is starting up or unavailable. Try again in a minute.", "disconnected"
+        return {"provider": "ollama", "connected": False, "model": OLLAMA_MODEL,
+                "model_available": False, "status": state, "message": msg}
 
     except (httpx.HTTPError, ValueError):
         return {

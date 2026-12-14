@@ -232,7 +232,7 @@ async def generate_insight(
             f"{local_prefix()}AI generation failed: {exc}"
         ) from exc
 
-    except Exception:
+    except Exception as exc:
         raise RuntimeError(
             "AI insight generation failed because the local model returned an unexpected response."
         ) from exc

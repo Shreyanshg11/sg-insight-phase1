@@ -1,86 +1,37 @@
 # SG-Insight v1.1.0 — Deployment Runbook
 
-> **Status: UNVERIFIED.** Nothing in this runbook has been executed against Docker, Nginx, GitHub Actions or Render
-> (no such environment was available during release testing). Treat every step as a checklist to *prove*, and record
-> the result in the table at the end. The application itself (backend, frontend build, real-browser UI) was verified
-> locally without containers; see `VERIFICATION_REPORT_v1.1.0.md`.
+**Release status: NOT READY.** The implementation copy has not passed a final backend suite, frontend lint/build, Docker check, or live hosting validation. This is a release checklist, not deployment evidence.
 
-SG-Insight is a **single-operator, single-instance** application. Run exactly one backend process/container with one
-persistent data directory. Do not scale horizontally.
+## Before provisioning
 
-## 0. Common prerequisites
+1. Review current Render plan and persistent disk pricing. `render.yaml` declares one paid single-instance service with a 1 GB disk mounted at `/app/data`; syncing may incur charges. No service was created or changed.
+2. Confirm a backup plan for SQLite and version files, an approved recovery target, data retention policy, and an accountable operator.
+3. Generate `SG_INSIGHT_SESSION_SECRET` and temporary `SG_INSIGHT_BOOTSTRAP_TOKEN` with a cryptographically secure generator; keep both in the hosting secret store. Never store the plaintext account password in shell history or repository files.
+4. Configure HTTPS, exact same-site frontend/API hostnames, and exact `CORS_ORIGINS`. Preserve `HttpOnly`, `Secure`, `SameSite=Strict` cookies.
+5. Review whether Cloudflare Workers AI is approved for the data. Default to Ollama; if Cloudflare is selected, inspect redaction behavior and test with synthetic data first.
 
-1. Create the operator password hash (prompted, not echoed): `cd backend && python -m app.core.auth --hash-password`
-   → copy the printed `scrypt$...` value into `SG_INSIGHT_AUTH_PASSWORD_HASH`.
-2. Generate a signing key (>= 32 bytes): `python -c "import secrets; print(secrets.token_urlsafe(48))"` → `SG_INSIGHT_SESSION_SECRET`.
-3. Keep both in your host's secret store or an untracked `.env`. Never commit them.
-4. Production requires `ENVIRONMENT=production`, `SG_INSIGHT_COOKIE_SECURE=true`, HTTPS, and an exact `CORS_ORIGINS`.
-   The backend refuses to start in production without the hash and secret.
+## First account and dataset migration
 
-## 1. Docker Compose (self-hosted)
+1. Set the temporary bootstrap token before starting a new empty account database.
+2. Complete first-account setup through the UI; verify login and logout. Remove the bootstrap token immediately after setup.
+3. Provision later accounts using `python -m app.core.user_admin create-user <username>` with interactive password entry.
+4. Existing rows with no `owner_id` are quarantined. Back up and verify first, list UUIDs with `python -m app.core.user_admin list-unowned`, review ownership with the data owner, then map only individually approved IDs with `assign-unowned <dataset_id> <username> --confirm-backup`.
 
-```bash
-# create an untracked .env next to docker-compose.yml, e.g.:
-#   ENVIRONMENT=production
-#   SG_INSIGHT_AUTH_PASSWORD_HASH=scrypt$...
-#   SG_INSIGHT_SESSION_SECRET=<random 48+ chars>
-#   SG_INSIGHT_COOKIE_SECURE=true          # only when users reach the site over HTTPS (terminate TLS in front of nginx)
-#   CORS_ORIGINS=https://sg-insight.example.com
-docker compose build
-docker compose up -d
-```
+## Validation gates
 
-Verify (each must pass before calling the deployment good):
+On a clean checkout with supported Python/Node toolchains, run the backend suite, frontend tests, lint and production build. With Docker available, build the actual configured base images and verify Compose health/readiness, API proxying, owner isolation, logout revocation and storage persistence across a restart using disposable data. On staging, verify custom-domain cookies/CORS, account setup, backups and restore, rate limits, and the selected AI provider.
 
-| # | Check | Command / action | Expected |
-|---|---|---|---|
-| 1 | Containers healthy | `docker compose ps` | `backend` healthy, `frontend` up |
-| 2 | Readiness through Nginx | `curl -i http://localhost:8080/api/readyz` | 200 |
-| 3 | Liveness | `curl -i http://localhost:8080/api/healthz` | 200 |
-| 4 | Frontend served | open `http://localhost:8080` | Sign-in page (login enabled) |
-| 5 | Auth enforced | `curl -i http://localhost:8080/api/dataset/ml/predict -X POST -d '{}' -H 'Content-Type: application/json'` | 401 |
-| 6 | Backend not exposed | `curl -m 3 http://localhost:8000/api/readyz` | connection refused |
-| 7 | Upload through proxy | sign in, upload a CSV of a few MB | succeeds (limit 50 MB; nginx `client_max_body_size 51M`) |
-| 8 | Report downloads through Nginx | train a model, download HTML and XLSX reports | files `ml_evaluation_report.html/.xlsx`, correct MIME, open correctly |
-| 9 | Persistence | `docker compose restart backend`, reload | datasets still listed; (trained models are intentionally gone — retrain) |
-| 10 | Rate-limit identity | confirm clients are not all sharing one bucket (`SG_INSIGHT_TRUST_PROXY`, nginx pinned to `172.28.0.10`) | per-client limits |
+Never run `docker compose down -v` against retained data. Preserve SQLite and version files as one consistent backup. Restore into a new empty target, verify `/api/readyz`, login, dataset reads, owner separation, and logout revocation before considering recovery complete.
 
-Data lives in the named volume `sg-insight-data` (`/app/data`). **`docker compose down -v` deletes it** — back up first.
+## Evidence for this implementation task
 
-**Backup / restore**
-
-```bash
-docker compose exec backend python -m app.core.backup create /tmp/sg-insight-backup.zip
-docker compose cp backend:/tmp/sg-insight-backup.zip ./sg-insight-backup.zip              # copy it off the host
-# restore into a NEW empty directory/volume, never over live data:
-python -m app.core.backup restore sg-insight-backup.zip /path/to/new-data-dir
-```
-
-Restore refuses a non-empty target. After restoring, point `SG_INSIGHT_DATA_DIR` at it and confirm `/api/readyz`.
-
-**Update / rollback:** take a backup, `git pull` (or unpack the new release), `docker compose build && docker compose up -d`.
-To roll back, redeploy the previous release and, if needed, restore the backup into a new volume.
-
-## 2. Render
-
-`render.yaml` defines a Docker backend (paid single instance + 1 GB disk at `/app/data`) and a static frontend.
-
-**Cookie constraint:** the session cookie is `Secure`, `HttpOnly`, `SameSite=Strict`. `*.onrender.com` subdomains are
-different sites, so login fails across them (and the backend refuses to start with an `onrender.com` CORS origin).
-Use **custom domains on one registrable domain**: `app.example.com` (frontend) and `api.example.com` (backend).
-
-1. Create a Blueprint from the repository; Render reads `render.yaml`.
-2. Add the custom domains `api.example.com` (backend) and `app.example.com` (frontend) and configure DNS.
-3. Backend env: `CORS_ORIGINS=https://app.example.com`, `SG_INSIGHT_AUTH_PASSWORD_HASH=<hash>`; `SG_INSIGHT_SESSION_SECRET` is generated; `ENVIRONMENT=production`, `SG_INSIGHT_COOKIE_SECURE=true`, `SG_INSIGHT_DATA_DIR=/app/data` are preset.
-4. Frontend env (build time): `VITE_API_URL=https://api.example.com`. Redeploy the frontend after changing it.
-5. Verify with the same checks as table above, using the real URLs (readyz on `https://api.example.com/api/readyz`; sign in at `https://app.example.com`; upload; train; download both reports; logout).
-6. Take regular backups; Render disks are not backups. Ollama is optional and needs a reachable private server.
-
-## 3. Verification record (fill in during deployment)
-
-| Item | Result | Date | By |
-|---|---|---|---|
-| Docker build (backend, frontend) | NOT RUN | | |
-| Compose up + checks 1–10 | NOT RUN | | |
-| GitHub Actions run | NOT RUN | | |
-| Render deploy + checks | NOT RUN | | |
+| Check | Result |
+| --- | --- |
+| Original checkout/data preservation | PASS; implementation ran in an extracted copy |
+| Python syntax compilation | PASS earlier in the isolated copy |
+| Frontend unit tests | 21 passed earlier; final rerun blocked by npm registry DNS (`ENOTFOUND`) |
+| Backend regression suite | NOT VERIFIED; pytest absent in the isolated venv and dependency install unavailable |
+| Frontend lint / build | NOT VERIFIED after changes; dependencies unavailable |
+| Docker image/Compose | NOT VERIFIED; Docker unavailable |
+| Render YAML/configuration | Static review only; no service/account access and no deployment |
+| Live staging, backup/restore, Ollama/Cloudflare inference | NOT VERIFIED |

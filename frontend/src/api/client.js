@@ -1,13 +1,26 @@
-const BASE_URL = import.meta.env.VITE_API_URL || "http://localhost:8000";
+// Unset (undefined) -> local dev backend. Empty string -> same-origin (backend serves the UI, or nginx proxies /api).
+const _apiUrl = import.meta.env.VITE_API_URL;
+const configuredApiUrl = _apiUrl === undefined ? "http://localhost:8000" : _apiUrl;
+let apiUrlEnd = configuredApiUrl.length;
+while (apiUrlEnd > 0 && configuredApiUrl.charCodeAt(apiUrlEnd - 1) === 47) apiUrlEnd -= 1;
+const BASE_URL = configuredApiUrl.slice(0, apiUrlEnd);
 const apiFetch = (input, init = {}) => fetch(input, { credentials: "include", ...init });
 
 export async function getAuthStatus() {
   return handle(await apiFetch(`${BASE_URL}/api/auth/status`));
 }
 
-export async function login(password) {
+export async function login(username, password) {
+  if (password === undefined) { password = username; username = undefined; }
   return handle(await apiFetch(`${BASE_URL}/api/auth/login`, {
-    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ password }),
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ username, password }),
+  }));
+}
+
+export async function bootstrapAccount(username, password, bootstrapToken) {
+  return handle(await apiFetch(`${BASE_URL}/api/auth/bootstrap`, {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ username, password, bootstrap_token: bootstrapToken }),
   }));
 }
 

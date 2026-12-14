@@ -11,7 +11,7 @@ from app.core.auth import hash_password
 from app.main import app
 
 PASSWORD = "Correct-horse-battery-42!"
-PUBLIC = {"/", "/api/auth/status", "/api/auth/login", "/api/healthz", "/api/readyz"}
+PUBLIC = {"/", "/api/auth/status", "/api/auth/login", "/api/auth/bootstrap", "/api/healthz", "/api/readyz"}
 
 
 @pytest.fixture

@@ -281,7 +281,7 @@ class TestOllamaClient:
             return self
         async def __aexit__(self, *a):
             return False
-        async def post(self, url, json):
+        async def post(self, url, json, headers=None):
             self.payloads.append(json)
             if self.error:
                 raise self.error

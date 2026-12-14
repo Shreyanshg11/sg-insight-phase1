@@ -18,7 +18,11 @@ import os
 import re
 import time
 
+import numpy as np
+import pandas as pd
+
 from app.core.action_policy import is_copilot_executable, is_review_only
+from app.core.data_privacy import is_sensitive_column, sanitize_external_messages
 from app.engines.ai_engine import _check_grounding
 from app.engines.llm_client import chat as ollama_chat, label as llm_label, timeout_seconds as llm_timeout   # provider switch; alias keeps the test seam
 from app.engines.ollama_client import OllamaError, OllamaTimeout, OLLAMA_TIMEOUT
@@ -42,6 +46,8 @@ STRICT RULES:
 1. Ground every factual claim in tool results.
 2. Never invent numbers, column names, statistics, or findings.
 3. Use tools whenever information about the dataset is needed.
+3a. For customer/entity totals use row count, or distinct_count of an ID only when uniqueness is requested; never sum identifiers.
+3b. Group-wise customer counts use count rows by the requested segment. Use sum only for additive measures, mean for average, min/max for extrema.
 4. Never apply cleaning or feature transformations yourself.
 5. Propose at most ONE executable action per response.
 6. Only propose executable actions explicitly supported by recommendation tools.
@@ -103,10 +109,46 @@ has_more_suggestions must indicate whether another reasonable recommendation is 
 """
 
 
-GROUPED_OPERATIONS = ("sum",)       # the only supported aggregation; a new one must be added here AND implemented below
+GROUPED_OPERATIONS = ("count", "distinct_count", "sum", "mean", "min", "max")
 GROUPED_MAX_GROUP_COLUMNS = 3
 GROUPED_MAX_CATEGORIES = 50          # a group_by column must be categorical: at most this many distinct values
 GROUPED_MAX_GROUPS_REPORTED = 15
+
+_LOG_COLUMN_ARGUMENTS = {"column", "value_column", "columns", "column_names", "group_by", "target", "features"}
+_LOG_ENUM_ARGUMENTS = {"operation", "chart_type", "format", "analysis_type", "method", "action"}
+
+
+def _safe_tool_arguments(tool_input: dict, df) -> dict:
+    """Keep only schema/enum metadata in logs; omit arbitrary user values and redact sensitive column names."""
+    safe = {}
+    for key, value in tool_input.items():
+        if key in _LOG_COLUMN_ARGUMENTS:
+            values = value if isinstance(value, list) else [value]
+            cleaned = []
+            for name in values:
+                if not isinstance(name, str) or name not in df.columns:
+                    cleaned.append("[unknown column]")
+                elif is_sensitive_column(name):
+                    cleaned.append("[sensitive column]")
+                else:
+                    cleaned.append(name)
+            safe[key] = cleaned if isinstance(value, list) else (cleaned[0] if cleaned else None)
+        elif key in _LOG_ENUM_ARGUMENTS and isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,40}", value):
+            safe[key] = value
+    sanitized = sanitize_external_messages([{"role": "assistant", "tool_calls": [
+        {"function": {"name": "tool", "arguments": safe}}
+    ]}])
+    return sanitized[0]["tool_calls"][0]["function"]["arguments"] if sanitized else {}
+
+
+def _safe_tool_outcome(outcome: str, df) -> str:
+    """Redact PII and sensitive schema labels while retaining actionable non-sensitive error text."""
+    result = sanitize_external_messages([{"role": "assistant", "content": outcome}])
+    text = result[0].get("content", "") if result else ""
+    for column in df.columns:
+        if is_sensitive_column(column) and str(column):
+            text = text.replace(str(column), "[sensitive column]")
+    return text
 
 
 def _get_tools_and_dispatch(df, goal_keywords, investigation_goal):
@@ -234,7 +276,7 @@ def _get_tools_and_dispatch(df, goal_keywords, investigation_goal):
         }
 
     def get_grouped_aggregation(tool_input):
-        """Read-only: SUM of a numeric column per group of one or more categorical columns. Never changes df."""
+        """Read-only COUNT/SUM/MEAN/MIN/MAX aggregation by categorical columns. Never changes df."""
         value_col = tool_input.get("value_column")
         group_cols = tool_input.get("group_by")
         raw_operation = tool_input.get("operation")
@@ -242,58 +284,121 @@ def _get_tools_and_dispatch(df, goal_keywords, investigation_goal):
 
         if operation not in GROUPED_OPERATIONS:
             return {"error": f"Unsupported operation '{raw_operation}'. Supported operations: {', '.join(GROUPED_OPERATIONS)}."}
-        if not isinstance(value_col, str):
+        if operation in {"count", "distinct_count"} and value_col is None:
+            if operation == "distinct_count":
+                return {"error": "distinct_count requires an identifier value_column."}
+        elif not isinstance(value_col, str):
             return {"error": "value_column must be the name of a numeric column."}
-        if isinstance(group_cols, str):
+        if group_cols is None or group_cols == "":        # absent/empty group_by: a single total over all valid rows
+            group_cols = []
+        elif isinstance(group_cols, str):
             group_cols = [group_cols]
-        if not isinstance(group_cols, list) or not group_cols or not all(isinstance(c, str) for c in group_cols):
-            return {"error": "group_by must be a non-empty list of column names."}
+            if group_cols[0].lstrip().startswith("["):      # a JSON array sent as text: '["Region"]'
+                try:
+                    decoded = json.loads(group_cols[0])
+                except ValueError:
+                    decoded = None
+                if isinstance(decoded, list):
+                    group_cols = decoded
+        if not isinstance(group_cols, list) or not all(isinstance(c, str) for c in group_cols):
+            return {"error": "group_by must be a non-empty list of column names, or omitted for a total over all rows."}
         if len(group_cols) > GROUPED_MAX_GROUP_COLUMNS:
             return {"error": f"group_by accepts at most {GROUPED_MAX_GROUP_COLUMNS} columns (got {len(group_cols)})."}
         if len(set(group_cols)) != len(group_cols):
             return {"error": "group_by lists the same column more than once."}
-        for col in [value_col, *group_cols]:
+        for col in ([value_col] if value_col is not None else []) + group_cols:
             if col not in df.columns:
-                return {"error": f"No column named '{col}' in this dataset."}
-        if value_col in group_cols:
+                close = [c for c in df.columns if str(c).strip().lower() == col.strip().lower()]
+                hint = f" Did you mean '{close[0]}'?" if close else ""
+                names = ", ".join(f"'{c}'" for c in list(df.columns)[:40])
+                return {"error": f"No column named '{col}' in this dataset.{hint} Available columns: {names}."}
+        if value_col is not None and value_col in group_cols:
             return {"error": f"'{value_col}' is the value column and cannot also be a group_by column."}
-        values = df[value_col]
-        if values.dtype.kind not in "iuf":                # same numeric test as get_column_stats; booleans and text are rejected
-            return {"error": f"'{value_col}' is not a numeric column (dtype {values.dtype}); sum needs a numeric column."}
+        if operation in {"sum", "mean", "min", "max"}:
+            if not isinstance(value_col, str):
+                return {"error": f"{operation} requires a numeric value_column."}
+            identifier_column = (
+                bool(re.search(r"(?:^|[^a-z0-9])(?:id|identifier|uuid|key)$", value_col, re.I))
+                or bool(re.search(r"(?:ID|Id)$", value_col))
+                or value_col.casefold() in {"customerid", "userid", "accountid", "orderid", "productid", "entityid"}
+            )
+            if identifier_column:
+                if operation == "sum":
+                    return {"error": f"'{value_col}' appears to be an identifier; summing identifiers is not meaningful. Use count or distinct_count."}
+            if df[value_col].dtype.kind not in "iuf":
+                return {"error": f"'{value_col}' is not a numeric column; {operation} requires numeric values."}
         for col in group_cols:
             distinct = int(df[col].nunique())
             if distinct > GROUPED_MAX_CATEGORIES:
                 return {"error": f"'{col}' has {distinct} distinct values; group_by needs a categorical column "
                                  f"with at most {GROUPED_MAX_CATEGORIES}."}
 
-        numbers = values.astype("float64").replace([float("inf"), float("-inf")], float("nan"))
-        keys = [df[col] for col in group_cols]
-        usable = numbers.notna()                       # rows with a finite value AND no missing group key
-        for key in keys:
-            usable &= key.notna()
-        grouped = numbers[usable].reset_index(drop=True).groupby(
-            [key[usable].reset_index(drop=True) for key in keys], sort=False, observed=True)
-        totals, counts = grouped.sum(), grouped.size()
+        values = df[value_col] if value_col is not None else None
+        numbers = (values.astype("float64").replace([float("inf"), float("-inf")], float("nan"))
+                   if operation not in {"count", "distinct_count"} else None)
+        usable = pd.Series(True, index=df.index)
+        for col in group_cols:
+            usable &= df[col].notna()
+        if operation not in {"count", "distinct_count"}:
+            usable &= numbers.notna()
+        elif value_col is not None:
+            usable &= values.notna()
+        frame = df.loc[usable].reset_index(drop=True)
+        numbers_used = numbers.loc[usable].reset_index(drop=True) if numbers is not None else None
+        rows = []
 
-        def plain(value):                              # JSON-safe group label
+        def plain(value):
             value = value.item() if hasattr(value, "item") else value
             return value if value is None or isinstance(value, (str, int, float, bool)) else str(value)
 
-        rows = []
-        for key, total, count in zip(totals.index, totals.to_numpy(), counts.to_numpy()):
-            key = key if isinstance(key, tuple) else (key,)
-            rows.append({"group": {col: plain(v) for col, v in zip(group_cols, key)},
-                         "sum": round(float(total), 6), "row_count": int(count)})
-        rows.sort(key=lambda r: (-r["sum"], [str(r["group"][c]) for c in group_cols]))   # largest first, ties by label
-        grand_total = round(float(numbers[usable].sum()), 6)
-        if abs(grand_total) == float("inf") or any(abs(r["sum"]) == float("inf") for r in rows):
-            return {"error": "A sum overflowed: the values are too large to add."}
-
-        used = int(usable.sum())
+        if group_cols:
+            groups = frame.groupby(group_cols, sort=False, observed=True, dropna=True)
+            for key, part in groups:
+                key = key if isinstance(key, tuple) else (key,)
+                if operation == "count": result = len(part)
+                elif operation == "distinct_count": result = int(part[value_col].nunique())
+                elif operation == "sum": result = float(numbers_used.loc[part.index].sum())
+                elif operation == "mean": result = float(numbers_used.loc[part.index].mean())
+                elif operation == "min": result = float(numbers_used.loc[part.index].min())
+                else: result = float(numbers_used.loc[part.index].max())
+                aggregate = int(result) if operation in {"count", "distinct_count"} else round(result, 6)
+                entry = {"group": {col: plain(v) for col, v in zip(group_cols, key)}, "row_count": int(len(part))}
+                if operation == "sum": entry["sum"] = aggregate
+                else: entry["value"] = aggregate
+                if operation in {"count", "distinct_count"}: entry[operation] = aggregate
+                rows.append(entry)
+        else:
+            if frame.empty:
+                if operation == "sum":
+                    return {"error": f"'{value_col}' has no valid numeric values to sum."}
+                return {"error": f"No valid rows/values available for {operation}."}
+            if operation == "count": result = len(frame)
+            elif operation == "distinct_count": result = int(frame[value_col].nunique())
+            elif operation == "sum": result = float(numbers_used.sum())
+            elif operation == "mean": result = float(numbers_used.mean())
+            elif operation == "min": result = float(numbers_used.min())
+            else: result = float(numbers_used.max())
+            aggregate = int(result) if operation in {"count", "distinct_count"} else round(result, 6)
+            entry = {"group": {}, "row_count": int(len(frame))}
+            if operation == "sum": entry["sum"] = aggregate
+            else: entry["value"] = aggregate
+            if operation in {"count", "distinct_count"}: entry[operation] = aggregate
+            rows = [entry]
+        rows.sort(key=lambda r: (-r.get("value", r.get("sum")), [str(r["group"].get(c)) for c in group_cols]))
+        if operation == "count": grand_total = len(frame)
+        elif operation == "distinct_count": grand_total = int(frame[value_col].nunique())
+        elif operation == "sum": grand_total = round(float(numbers_used.sum()), 6)
+        else: grand_total = round(float(getattr(numbers_used, operation)()), 6)
+        if isinstance(grand_total, float) and not np.isfinite(grand_total):
+            if operation == "sum":
+                return {"error": "A sum overflowed: the values are too large to add."}
+            return {"error": f"{operation} result is not finite."}
+        used = int(len(frame))
         shown = min(len(rows), GROUPED_MAX_GROUPS_REPORTED)
         return {
             "operation": operation,
             "value_column": value_col,
+            "aggregate_value": grand_total,
             "group_by": group_cols,
             "total_groups": len(rows),
             "groups_shown": shown,
@@ -355,19 +460,20 @@ def _get_tools_and_dispatch(df, goal_keywords, investigation_goal):
         ),
         (
             "get_grouped_aggregation",
-            "Read-only grouped aggregation: the SUM of a numeric column grouped by one or more categorical columns "
-            "(at most 3 group columns, each with at most 50 distinct values). Returns groups sorted by sum (largest "
-            "first) with a row count per group, plus rows used and excluded (rows with a missing value or missing "
-            "group key are excluded and counted). Labels are returned exactly as stored: labels that differ by case, "
-            "spaces or spelling are separate groups. Use it for questions like 'total X by Y'. Only the operation 'sum' is supported.",
+            "Read-only aggregation supports count, distinct_count, sum, mean, min, and max. For 'how many customers/records' "
+            "count rows with operation=count and OMIT value_column. Never sum an ID. For unique entities use distinct_count "
+            "with the entity ID column. Group-wise customer counts group by the requested segment and count records. "
+            "Use sum only for additive measures such as revenue or Monetary; mean for average, min for minimum, max for "
+            "maximum. Numeric measures require value_column. At most 3 categorical group columns, each with at most 50 "
+            "distinct values. Missing group keys are excluded and counted. Labels are exact as stored.",
             {
                 "type": "object",
                 "properties": {
-                    "value_column": {"type": "string", "description": "Numeric column to sum."},
-                    "group_by": {"type": "array", "items": {"type": "string"}, "description": "1 to 3 categorical column names."},
-                    "operation": {"type": "string", "enum": ["sum"]},
+                    "value_column": {"type": "string", "description": "Numeric measure column, or entity ID for distinct_count; omit for row count."},
+                    "group_by": {"type": "array", "items": {"type": "string"}, "description": "Optional categorical column names."},
+                    "operation": {"type": "string", "enum": list(GROUPED_OPERATIONS)},
                 },
-                "required": ["value_column", "group_by"],
+                "required": ["operation"],
             },
         ),
     ]
@@ -684,6 +790,24 @@ _GROUPED_REQUIRED = ("value_column", "group_by", "groups", "total_groups", "grou
                      "grand_total")
 
 
+def _segment_metric_operation(message: str) -> str | None:
+    """Return the required deterministic aggregation for an explicit segment metric/comparison question."""
+    text = (message or "").casefold()
+    if not re.search(r"\b(segment|group|category|region|cohort|tier|each|per)\b", text):
+        return None
+    if re.search(r"\b(average|avg|mean)\b|\bcompare\w*\b|\b(higher|lower|difference)\b", text):
+        return "mean"
+    if re.search(r"\b(count|number|many|customers?|records?|how many)\b", text):
+        return "count"
+    if re.search(r"\b(minimum|min)\b", text):
+        return "min"
+    if re.search(r"\b(max|maximal|maximum)\b", text):
+        return "max"
+    if re.search(r"\b(sum|total)\b", text):
+        return "sum"
+    return None
+
+
 def _valid_grouped_results(gathered_results: dict) -> list[dict]:
     """Every well-formed get_grouped_aggregation result of this turn, in call order (errors and malformed ones are skipped)."""
     return [r for r in gathered_results.get("get_grouped_aggregation", [])
@@ -710,21 +834,51 @@ def _fmt_number(value) -> str:
 
 
 def _render_grouped_report(results: list[dict]) -> tuple[str, str]:
-    """Deterministic answer for grouped sums: every figure and every group-to-value pairing is copied from the tool result, labels
+    """Deterministic answer for grouped aggregates: every figure and every group-to-value pairing is copied from the tool result, labels
     exactly as stored. Returns (reply, claims_text). claims_text is the same text with each data label / column name replaced by
     '~', so the numeric grounding check judges the FIGURES and not digits that happen to sit inside a label such as 'Zone 12'."""
     def build(show) -> str:
         blocks = []
         for g in results:
             cols = g["group_by"]
-            lines = [f"### Sum of {show(g['value_column'])} by {', '.join(show(c) for c in cols)}", "",
-                     "| " + " | ".join([show(c) for c in cols] + [f"Sum of {show(g['value_column'])}", "Rows"]) + " |",
+            operation = g.get("operation", "sum")
+            value_column = g.get("value_column")
+            title = {"count": "Count rows", "distinct_count": f"Distinct count of {show(value_column)}",
+                     "sum": f"Sum of {show(value_column)}", "mean": f"Mean of {show(value_column)}",
+                     "min": f"Minimum {show(value_column)}", "max": f"Maximum {show(value_column)}"}.get(operation, "Aggregation")
+            if operation == "sum":
+                if not cols:
+                    blocks.append(f"### Total {show(value_column)}\n\n**Total {show(value_column)}:** {_fmt_number(g['grand_total'])} "
+                                  f"across {g['rows_used']} rows used ({g['rows_excluded']} of {g['rows_total']} rows excluded: missing value).")
+                    continue
+                lines = [f"### Sum of {show(value_column)} by {', '.join(show(c) for c in cols)}", "",
+                         "| " + " | ".join([show(c) for c in cols] + [f"Sum of {show(value_column)}", "Rows"]) + " |",
+                         "|" + "---|" * len(cols) + "---:|---:|"]
+                for group in g["groups"]:
+                    lines.append("| " + " | ".join([show(group["group"].get(c)) for c in cols]
+                                                   + [_fmt_number(group["sum"]), str(group["row_count"])]) + " |")
+                lines += ["", f"**Total {show(value_column)}:** {_fmt_number(g['grand_total'])} across {g['rows_used']} rows used "
+                              f"({g['rows_excluded']} of {g['rows_total']} rows excluded: missing value or missing group label)."]
+                if g.get("truncated"):
+                    lines.append(f"Showing the {g['groups_shown']} largest of {g['total_groups']} groups; the remaining groups are not listed.")
+                variants = _label_variants(g)
+                if variants:
+                    lines.append("**Labels that differ only by letter case or spaces are separate groups here and were not merged:** "
+                                 + "; ".join(" / ".join(f"'{show(label)}'" for label in labels) for labels in variants[:5]) + ".")
+                blocks.append("\n".join(lines))
+                continue
+            if not cols:                                   # ungrouped total: one sentence, no table
+                unit = "records" if operation == "count" else f"rows used ({g['rows_excluded']} excluded)"
+                blocks.append(f"### {title}\n\n**{title}:** {_fmt_number(g['grand_total'])} {unit}.")
+                continue
+            lines = [f"### {title} by {', '.join(show(c) for c in cols)}", "",
+                     "| " + " | ".join([show(c) for c in cols] + [title, "Rows"]) + " |",
                      "|" + "---|" * len(cols) + "---:|---:|"]
             for group in g["groups"]:
                 lines.append("| " + " | ".join([show(group["group"].get(c)) for c in cols]
-                                               + [_fmt_number(group["sum"]), str(group["row_count"])]) + " |")
-            lines += ["", f"**Total {show(g['value_column'])}:** {_fmt_number(g['grand_total'])} across {g['rows_used']} rows used "
-                          f"({g['rows_excluded']} of {g['rows_total']} rows excluded: missing value or missing group label)."]
+                                               + [_fmt_number(group.get("value", group.get("sum", group.get(operation)))), str(group["row_count"])]) + " |")
+            lines += ["", f"**Overall {title.lower()}:** {_fmt_number(g['grand_total'])} across {g['rows_used']} rows used "
+                          f"({g['rows_excluded']} of {g['rows_total']} rows excluded)."]
             if g.get("truncated"):
                 lines.append(f"Showing the {g['groups_shown']} largest of {g['total_groups']} groups; the remaining groups are not listed.")
             variants = _label_variants(g)
@@ -767,6 +921,7 @@ async def send_message(
     messages.append({"role": "user", "content": message})
 
     gathered_results = {}
+    succeeded: set = set()         # (tool, canonical arguments) of calls that already returned a result without error
     draft_response = ""
     tool_chars_used = 0
     turn_id, llm_calls, tool_executions, length_retry_used = os.urandom(4).hex(), 0, 0, False
@@ -825,6 +980,7 @@ async def send_message(
 
         messages.append(assistant_message)
 
+        repeats = 0
         for tool_call in tool_calls:
             function = tool_call.get("function", {})
 
@@ -841,6 +997,16 @@ async def send_message(
                     f"Invalid arguments returned for tool: {tool_name}"
                 )
 
+            signature = (tool_name, json.dumps(tool_input, sort_keys=True, default=str))
+            if signature in succeeded:
+                # The same call already succeeded and its result is in the history: running it again adds nothing and a
+                # model that keeps repeating it would only burn the step budget.
+                repeats += 1
+                logger.info("copilot turn %s tool %s repeated an earlier successful call; not executed again", turn_id, tool_name)
+                messages.append({"role": "tool", "content": json.dumps(
+                    {"note": "This exact call was already made and its result is above. Do not repeat it; answer from that result."})})
+                continue
+
             try:
                 result = dispatch[tool_name](tool_input)
 
@@ -856,7 +1022,11 @@ async def send_message(
             elif tool_name == "get_grouped_aggregation" and isinstance(result, dict):
                 outcome = "groups=%s rows_used=%s/%s truncated=%s" % (result.get("total_groups"), result.get("rows_used"),
                                                                       result.get("rows_total"), result.get("truncated"))
-            logger.info("copilot turn %s tool %s args=%s -> %s", turn_id, tool_name, _clip(json.dumps(tool_input, default=str), 300), outcome)
+            # Log only allowlisted schema/enum arguments. User filter values,
+            # records, secrets, and sensitive column labels never enter the trace.
+            safe_args = json.dumps(_safe_tool_arguments(tool_input, df), ensure_ascii=False)
+            safe_outcome = _safe_tool_outcome(outcome, df)
+            logger.info("copilot turn %s tool %s args=%s -> %s", turn_id, tool_name, safe_args, safe_outcome)
             compact = _compact_result(tool_name, result)
             content = json.dumps(compact, default=str)
             if tool_chars_used + len(content) > TOOL_TOTAL_MAX_CHARS:
@@ -866,21 +1036,59 @@ async def send_message(
             tool_chars_used += len(content)
 
             gathered_results.setdefault(tool_name, []).append(compact)
+            if not (isinstance(result, dict) and "error" in result):
+                succeeded.add(signature)
 
             messages.append({
                 "role": "tool",
                 "content": content,
             })
 
+        if (repeats and repeats == len(tool_calls)
+                and _valid_grouped_results(gathered_results) and set(gathered_results) <= _GROUPED_COMPANION_TOOLS):
+            break          # nothing new was requested and the verified table needs no model text: stop gathering
+
     else:
-        raise RuntimeError(
-            "Copilot couldn't reach a final answer within the tool-call limit."
-        )
+        # Step budget used up. A verified grouped result needs no model text (the report is built from the tool result),
+        # so it is still delivered; every other case keeps the original error.
+        if not (_valid_grouped_results(gathered_results) and set(gathered_results) <= _GROUPED_COMPANION_TOOLS):
+            raise RuntimeError(
+                "Copilot couldn't reach a final answer within the tool-call limit."
+            )
+        logger.warning("copilot turn %s used all %d tool steps; answering from the verified grouped result", turn_id, MAX_TOOL_STEPS)
 
     valid_outlier = _latest_valid_outlier(gathered_results)
     grounding_text = None          # set only by the deterministic grouped report (its labels are masked, figures are not)
+    segment_operation = _segment_metric_operation(message)
+    segment_results = [result for result in _valid_grouped_results(gathered_results)
+                       if result.get("operation") == segment_operation and result.get("group_by")]
 
-    if valid_outlier is not None:
+    if segment_operation:
+        if segment_results and set(gathered_results) <= _GROUPED_COMPANION_TOOLS:
+            reply, grounding_text = _render_grouped_report(segment_results)
+            parsed = {"reply": "### Verified segment findings\n\n" + reply,
+                      "proposed_action": None, "has_more_suggestions": False}
+        elif segment_results:
+            # Preserve the model-authored combined answer when the turn gathered
+            # other tools too; its numerical claims still pass the strict checker.
+            llm_calls += 1
+            parsed = await _final_answer(messages, draft_response, gathered_results)
+        elif _valid_grouped_results(gathered_results):
+            # A grouped result exists, but it used the wrong operation for the
+            # explicit request. Never reinterpret it as the requested metric.
+            parsed = {"reply": "I could not verify the requested segment-level metric from a grouped data result, so I’m omitting numerical findings.",
+                      "proposed_action": None, "has_more_suggestions": False}
+            grounding_text = parsed["reply"]
+        elif set(gathered_results) == {"get_grouped_aggregation"}:
+            # An error result can be explained by the model; any invented figures
+            # remain subject to the normal grounding check.
+            llm_calls += 1
+            parsed = await _final_answer(messages, draft_response, gathered_results)
+        else:
+            parsed = {"reply": "I could not verify the requested segment-level metric from a grouped data result, so I’m omitting numerical findings.",
+                      "proposed_action": None, "has_more_suggestions": False}
+            grounding_text = parsed["reply"]
+    elif valid_outlier is not None:
         # Deterministic, verified outlier report (it always replaced the model's text). No second model call.
         parsed = {
             "reply": _render_outlier_report(valid_outlier),

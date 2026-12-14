@@ -89,6 +89,7 @@ def init_db():
         conn.execute("""
             CREATE TABLE IF NOT EXISTS sessions (
                 dataset_id TEXT PRIMARY KEY,
+                owner_id TEXT,
                 filename TEXT NOT NULL,
                 investigation_goal TEXT,
                 goal_keywords TEXT NOT NULL,   -- JSON list
@@ -120,7 +121,116 @@ def init_db():
             )
         """)
         conn.execute("CREATE INDEX IF NOT EXISTS idx_revoked_sessions_expiry ON revoked_sessions(expires_at)")
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS users (
+                user_id TEXT PRIMARY KEY,
+                username TEXT NOT NULL,
+                username_key TEXT NOT NULL UNIQUE,
+                password_hash TEXT NOT NULL,
+                active INTEGER NOT NULL DEFAULT 1,
+                created_at TEXT NOT NULL
+            )
+        """)
     ensure_schema()  # additive migrations (last-activity column) for databases created by any earlier version
+
+
+def _user_values(username: str, password_hash: str) -> tuple[str, str, str]:
+    display_name = username.strip()
+    username_key = display_name.casefold()
+    if not 3 <= len(display_name) <= 64 or any(not (ch.isalnum() or ch in "._-") for ch in display_name):
+        raise ValueError("Username must be 3–64 letters, digits, dots, underscores or hyphens.")
+    if not isinstance(password_hash, str) or not password_hash.startswith("scrypt$"):
+        raise ValueError("A scrypt password hash is required.")
+    return str(uuid.uuid4()), display_name, username_key
+
+
+def _insert_user(conn, user_id: str, display_name: str, username_key: str, password_hash: str) -> dict:
+    try:
+        conn.execute(
+            "INSERT INTO users(user_id, username, username_key, password_hash, created_at) VALUES (?, ?, ?, ?, ?)",
+            (user_id, display_name, username_key, password_hash, datetime.now(timezone.utc).isoformat()),
+        )
+    except sqlite3.IntegrityError as exc:
+        raise ValueError("That username is already provisioned.") from exc
+    return {"user_id": user_id, "username": display_name}
+
+
+def create_user(username: str, password_hash: str) -> dict:
+    """Create an account through an operator-only management path."""
+    user_id, display_name, username_key = _user_values(username, password_hash)
+    with _connect() as conn:
+        return _insert_user(conn, user_id, display_name, username_key, password_hash)
+
+
+def create_first_user(username: str, password_hash: str) -> dict:
+    """Atomically create the sole bootstrap account; simultaneous public setup attempts cannot add more users."""
+    init_db()
+    user_id, display_name, username_key = _user_values(username, password_hash)
+    with _connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        if conn.execute("SELECT 1 FROM users LIMIT 1").fetchone():
+            raise ValueError("Initial account setup is already complete.")
+        return _insert_user(conn, user_id, display_name, username_key, password_hash)
+
+
+def get_user(username: str) -> Optional[dict]:
+    if not isinstance(username, str):
+        return None
+    with _connect() as conn:
+        row = conn.execute(
+            "SELECT user_id, username, password_hash, active FROM users WHERE username_key = ?",
+            (username.strip().casefold(),),
+        ).fetchone()
+    return dict(row) if row else None
+
+
+def get_user_by_id(user_id: str) -> Optional[dict]:
+    with _connect() as conn:
+        row = conn.execute("SELECT user_id, username, active FROM users WHERE user_id = ?", (user_id,)).fetchone()
+    return dict(row) if row else None
+
+
+def user_count() -> int:
+    with _connect() as conn:
+        return int(conn.execute("SELECT COUNT(*) FROM users WHERE active = 1").fetchone()[0])
+
+
+def account_store_configured() -> bool:
+    with _connect() as conn:
+        exists = conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'users'").fetchone()
+        if exists is None:
+            return False
+        return conn.execute("SELECT 1 FROM users LIMIT 1").fetchone() is not None
+
+
+def list_owner_ids() -> list[str]:
+    with _connect() as conn:
+        rows = conn.execute("SELECT DISTINCT owner_id FROM sessions WHERE owner_id IS NOT NULL").fetchall()
+    return [r["owner_id"] for r in rows]
+
+
+def list_unowned_sessions() -> list[str]:
+    """Return only IDs of quarantined legacy datasets; never deserialize their pickle files."""
+    with _connect() as conn:
+        rows = conn.execute("SELECT dataset_id FROM sessions WHERE owner_id IS NULL ORDER BY dataset_id").fetchall()
+    return [r["dataset_id"] for r in rows]
+
+
+def assign_unowned_session(dataset_id: str, owner_id: str) -> bool:
+    """Explicit offline migration primitive; only changes an unowned row and never picks an owner automatically."""
+    dataset_id = _validated_dataset_id(dataset_id)
+    try:
+        owner_id = str(uuid.UUID(owner_id))
+    except (ValueError, TypeError, AttributeError) as exc:
+        raise ValueError("Invalid owner ID") from exc
+    with _connect() as conn:
+        exists = conn.execute("SELECT 1 FROM users WHERE user_id = ? AND active = 1", (owner_id,)).fetchone()
+        if exists is None:
+            raise ValueError("The target account does not exist or is inactive.")
+        return conn.execute(
+            "UPDATE sessions SET owner_id = ? WHERE dataset_id = ? AND owner_id IS NULL",
+            (owner_id, dataset_id),
+        ).rowcount == 1
 
 
 def _validated_dataset_id(dataset_id: str) -> str:
@@ -153,7 +263,14 @@ def save_session(session, *, write_current_version: bool = False) -> None:
     version's storage rather than leaving orphaned files behind.
     """
     dataset_id = _validated_dataset_id(session.dataset_id)
+    owner_id = getattr(session, "owner_id", None)
+    if not isinstance(owner_id, str) or not owner_id:
+        raise ValueError("Dataset owner is required before persistence.")
     _ensure_dirs()
+    with _connect() as conn:
+        existing = conn.execute("SELECT owner_id FROM sessions WHERE dataset_id = ?", (dataset_id,)).fetchone()
+        if existing is not None and existing["owner_id"] != owner_id:
+            raise PermissionError("Dataset is not available to this account.")
     session_dir = VERSIONS_DIR / dataset_id
     session_dir.mkdir(parents=True, exist_ok=True)
 
@@ -180,19 +297,21 @@ def save_session(session, *, write_current_version: bool = False) -> None:
         conn.execute(
             """
             INSERT INTO sessions
-                (dataset_id, filename, investigation_goal, goal_keywords,
+                (dataset_id, owner_id, filename, investigation_goal, goal_keywords,
                  pinned_charts, version_count, created_at)
-            VALUES (?, ?, ?, ?, ?, ?,
+            VALUES (?, ?, ?, ?, ?, ?, ?,
                     COALESCE((SELECT created_at FROM sessions WHERE dataset_id = ?), ?))
             ON CONFLICT(dataset_id) DO UPDATE SET
+                owner_id = excluded.owner_id,
                 filename = excluded.filename,
                 investigation_goal = excluded.investigation_goal,
                 goal_keywords = excluded.goal_keywords,
                 pinned_charts = excluded.pinned_charts,
                 version_count = excluded.version_count
+            WHERE sessions.owner_id = excluded.owner_id
             """,
             (
-                session.dataset_id, session.filename, session.investigation_goal,
+                session.dataset_id, owner_id, session.filename, session.investigation_goal,
                 json.dumps(session.goal_keywords), json.dumps(session.pinned_charts),
                 session.version_number,
                 session.dataset_id, datetime.now(timezone.utc).isoformat(),
@@ -224,16 +343,21 @@ def save_session(session, *, write_current_version: bool = False) -> None:
 
 
 @storage_locked
-def load_session_data(dataset_id: str) -> Optional[dict]:
+def load_session_data(dataset_id: str, owner_id: str | None = None) -> Optional[dict]:
     """
     Returns a plain dict shaped for `session_store.py` to rebuild a
     DatasetSession + its ActionLogEntry list from, or None if this
     dataset_id was never persisted (e.g. genuinely doesn't exist).
     """
     dataset_id = _validated_dataset_id(dataset_id)
+    if owner_id is None:
+        from app.core.request_identity import current_owner_id
+        owner_id = current_owner_id()
     with _connect() as conn:
         row = conn.execute("SELECT * FROM sessions WHERE dataset_id = ?", (dataset_id,)).fetchone()
-        if row is None:
+        # Existing rows have a NULL owner until explicitly migrated. Never
+        # load their pickle files or assign them to whichever user asks first.
+        if row is None or row["owner_id"] != owner_id:
             return None
         log_rows = conn.execute(
             "SELECT * FROM log_entries WHERE dataset_id = ? ORDER BY version_index ASC",
@@ -267,6 +391,7 @@ def load_session_data(dataset_id: str) -> Optional[dict]:
 
     return {
         "filename": row["filename"],
+        "owner_id": row["owner_id"],
         "investigation_goal": row["investigation_goal"],
         "goal_keywords": json.loads(row["goal_keywords"]),
         "pinned_charts": json.loads(row["pinned_charts"]),
@@ -301,11 +426,13 @@ _DATASET_SCOPED_TABLES = ("copilot_proposals", "recommendation_status", "recomme
 
 @storage_locked
 def ensure_schema() -> None:
-    """Additive migration: last-activity column used by idle cleanup. Idempotent; never touches revoked_sessions."""
+    """Additive migrations. Legacy datasets remain quarantined with a NULL owner."""
     with _connect() as conn:
         cols = {r["name"] for r in conn.execute("PRAGMA table_info(sessions)")}
         if cols and "touched_at" not in cols:
             conn.execute("ALTER TABLE sessions ADD COLUMN touched_at TEXT")
+        if cols and "owner_id" not in cols:
+            conn.execute("ALTER TABLE sessions ADD COLUMN owner_id TEXT")
 
 
 @storage_locked
@@ -318,23 +445,31 @@ def touch(dataset_id: str) -> None:
 
 
 @storage_locked
-def list_activity() -> list[tuple[str, str]]:
+def list_activity(owner_id: str | None = None) -> list[tuple[str, str]]:
     """[(dataset_id, last_activity_iso)] oldest first; last activity falls back to creation time."""
     ensure_schema()
     with _connect() as conn:
-        rows = conn.execute("SELECT dataset_id, COALESCE(touched_at, created_at) AS last FROM sessions ORDER BY last").fetchall()
+        if owner_id is None:
+            rows = conn.execute("SELECT dataset_id, COALESCE(touched_at, created_at) AS last FROM sessions ORDER BY last").fetchall()
+        else:
+            rows = conn.execute("SELECT dataset_id, COALESCE(touched_at, created_at) AS last FROM sessions WHERE owner_id = ? ORDER BY last", (owner_id,)).fetchall()
     return [(r["dataset_id"], r["last"]) for r in rows]
 
 
 @storage_locked
-def delete_session(dataset_id: str) -> bool:
+def delete_session(dataset_id: str, owner_id: str | None = None) -> bool:
     """Remove one dataset's rows (session, log, proposals, recommendation history) and every version file.
     Authentication state (revoked_sessions) is deliberately never touched. True if anything existed."""
     dataset_id = _validated_dataset_id(dataset_id)
+    if owner_id is None:
+        from app.core.request_identity import current_owner_id
+        owner_id = current_owner_id()
     session_dir = VERSIONS_DIR / dataset_id
     existed = session_dir.exists()
     with _connect() as conn:
-        removed = conn.execute("DELETE FROM sessions WHERE dataset_id = ?", (dataset_id,)).rowcount
+        removed = conn.execute("DELETE FROM sessions WHERE dataset_id = ? AND owner_id = ?", (dataset_id, owner_id)).rowcount
+        if not removed:
+            return False
         conn.execute("DELETE FROM log_entries WHERE dataset_id = ?", (dataset_id,))
         present = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
         for table in _DATASET_SCOPED_TABLES:

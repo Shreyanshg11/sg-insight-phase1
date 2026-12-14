@@ -110,6 +110,12 @@ export default function UploadPage({ onUploaded }) {
           </p>
         </div>
       </div>
+      {aiStatus.provider === "cloudflare" && (
+        <p className="mt-2 rounded border border-signal-amber/30 bg-signal-amber/5 px-3 py-2 text-xs text-ink-400" role="note">
+          Cloudflare AI is an external service. Copilot requests include your question and verified aggregate results;
+          raw sample values and outlier rows are removed. Review AI privacy settings before using sensitive data.
+        </p>
+      )}
 
       <label className="mt-8 block text-xs font-medium uppercase tracking-wider text-ink-500">
         Investigation goal{" "}
