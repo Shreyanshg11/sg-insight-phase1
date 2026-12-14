@@ -1,78 +1,71 @@
-# Render Blueprint — see README.md's Deployment section for the full guide.
-# https://render.com/docs/blueprint-spec
-#
-# Two services. The backend uses a paid single-instance plan with persistent storage;
-# this application is not safe for multi-instance scaling in its current architecture.
-#   - sg-insight-backend: Dockerized FastAPI service (backend/Dockerfile)
-#   - sg-insight-frontend: native static site (Render builds+hosts the Vite
-#     bundle directly — no Docker needed here, and unlike a web service,
-#     Render's static hosting is free and never spins down)
-#
+# Single service serves API + UI. Persistent account and dataset storage requires
+# a paid single-instance service and disk; review plan/disk cost before syncing.
+# The shared origin preserves SameSite=Strict without cross-site cookie changes.
 services:
   - type: web
-    name: sg-insight-backend
+    name: sg-insight
     runtime: docker
-    plan: standard
-    rootDir: backend
-    dockerfilePath: ./Dockerfile
+    plan: starter
+    dockerfilePath: ./Dockerfile.render
+    dockerContext: .
     healthCheckPath: /api/readyz
     disk:
       name: sg-insight-data
       mountPath: /app/data
       sizeGB: 1
     envVars:
-      # AUTH COOKIE DESIGN: the session cookie is HttpOnly + Secure + SameSite=Strict (never relaxed).
-      # *.onrender.com subdomains are different "sites" to browsers, so a frontend on
-      # sg-insight-frontend.onrender.com can never send that cookie to sg-insight-backend.onrender.com.
-      # Use custom domains on ONE registrable domain, e.g. app.example.com (frontend) and
-      # api.example.com (backend): same site, so Strict cookies work with exact-origin CORS.
-      # Add both domains in the Render dashboard, then set the two values marked sync:false.
-      # The backend refuses to start if CORS_ORIGINS is an onrender.com URL.
       - key: ENVIRONMENT
         value: production
-      - key: CORS_ORIGINS          # exact frontend origin, e.g. https://app.example.com (no trailing slash)
-        sync: false
+      - key: SG_INSIGHT_SERVE_FRONTEND
+        value: "true"
       - key: SG_INSIGHT_COOKIE_SECURE
         value: "true"
-      - key: SG_INSIGHT_DATA_DIR
-        value: /app/data
-      - key: SG_INSIGHT_AUTH_PASSWORD_HASH
+      # Exact browser origin; set to the selected service/custom domain.
+      - key: CORS_ORIGINS
+        sync: false
+      # A one-time high-entropy token gates initial account creation. Remove it after first-account setup.
+      # The app fails closed if this token or an active account is missing.
+      - key: SG_INSIGHT_BOOTSTRAP_TOKEN
         sync: false
       - key: SG_INSIGHT_SESSION_SECRET
         generateValue: true
-      # Configure OLLAMA_BASE_URL/OLLAMA_MODEL only when a private Ollama server is available.
-
-  - type: web
-    name: sg-insight-frontend
-    runtime: static
-    rootDir: frontend
-    buildCommand: npm ci && npm run build
-    staticPublishPath: dist
-    envVars:
-      # Vite inlines this at BUILD time: the backend's custom-domain URL on the SAME registrable
-      # domain as this site, e.g. https://api.example.com (see AUTH COOKIE DESIGN above).
-      - key: VITE_API_URL
+      # Per-dataset memory guard rails; datasets are refused when they exceed
+      # these limits. No idle cleanup or session-count deletion is enabled.
+      - key: SG_INSIGHT_MAX_UPLOAD_MB
+        value: "10"
+      - key: SG_INSIGHT_MAX_DATAFRAME_MB
+        value: "80"
+      - key: SG_INSIGHT_MAX_XLSX_UNCOMPRESSED_MB
+        value: "30"
+      - key: SG_INSIGHT_MAX_SESSION_MEMORY_MB
+        value: "120"
+      - key: SG_INSIGHT_MAX_TOTAL_MEMORY_MB
+        value: "220"
+      # Global AI request budget (in memory: resets on restart, not a billing control - see docs/FREE_DEPLOYMENT.md).
+      - key: SG_INSIGHT_AI_BUDGET_REQUESTS
+        value: "200"
+      - key: SG_INSIGHT_AI_BUDGET_WINDOW_HOURS
+        value: "24"
+      # AI provider: "ollama" (default when empty) or "cloudflare". Chosen in the dashboard so a Blueprint sync never resets it.
+      - key: AI_PROVIDER
         sync: false
-    # Static hosting does not use frontend/nginx.conf, so mirror its browser security
-    # headers here. Keep the service worker uncached to allow clients to receive updates.
-    headers:
-      - path: /*
-        name: X-Content-Type-Options
-        value: nosniff
-      - path: /*
-        name: X-Frame-Options
-        value: DENY
-      - path: /*
-        name: Referrer-Policy
-        value: strict-origin-when-cross-origin
-      - path: /*
-        name: Permissions-Policy
-        value: camera=(), microphone=(), geolocation=()
-      - path: /sw.js
-        name: Cache-Control
-        value: no-cache
-    routes:
-      # SPA fallback so a hard refresh on a deep route doesn't 404.
-      - type: rewrite
-        source: /*
-        destination: /index.html
+      - key: CLOUDFLARE_ACCOUNT_ID         # 32-character hex account id (dashboard only)
+        sync: false
+      - key: CLOUDFLARE_API_TOKEN          # token with Workers AI permission (dashboard only, never commit)
+        sync: false
+      - key: CLOUDFLARE_AI_MODEL           # optional; a smaller model stretches the free daily allocation further
+        sync: false
+      - key: CLOUDFLARE_AI_TIMEOUT
+        value: "30"
+      - key: OLLAMA_BASE_URL               # e.g. https://<user>-<space>.hf.space  (set in the dashboard)
+        sync: false
+      - key: OLLAMA_API_KEY                # Hugging Face access token (read) - set in the dashboard, never commit
+        sync: false
+      - key: OLLAMA_MODEL
+        value: qwen2.5:3b
+      - key: OLLAMA_TIMEOUT
+        value: "170"
+      - key: OLLAMA_MAX_CONCURRENCY
+        value: "1"
+      - key: SG_INSIGHT_OLLAMA_KEEPWARM_MINUTES
+        value: "20"
