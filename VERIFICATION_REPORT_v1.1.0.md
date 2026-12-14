@@ -138,4 +138,4 @@ Modified (30):
 - frontend/src/lib/theme.test.js
 - frontend/src/main.jsx
 
-Regenerated: RELEASE_MANIFEST.md. Not modified: Dockerfiles, docker-compose.yml, render.yaml, nginx.conf, CI workflow, requirements/constraints.
+Regenerated: docs/archive/RELEASE_MANIFEST.md. Not modified: Dockerfiles, docker-compose.yml, render.yaml, nginx.conf, CI workflow, requirements/constraints.

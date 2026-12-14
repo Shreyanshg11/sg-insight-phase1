@@ -13,6 +13,8 @@ from fastapi.testclient import TestClient
 from app.core import persistence
 from app.core.auth import COOKIE_NAME, hash_password, valid_session
 from app.core.backup import create_backup, restore_backup
+from app.core.auth import LEGACY_USER_ID
+from app.core.request_identity import reset_current_owner_id, set_current_owner_id
 from app.core.session_store import store
 from app.main import app
 
@@ -53,6 +55,15 @@ def _age(did, hours):
 
 def _ids():
     return {d for d, _ in persistence.list_activity()}
+
+
+def _purge_as_operator(**kwargs):
+    """Run owner-scoped maintenance as the legacy operator that created these fixtures."""
+    token = set_current_owner_id(LEGACY_USER_ID)
+    try:
+        return store.purge(**kwargs)
+    finally:
+        reset_current_owner_id(token)
 
 
 # ------------------------------------------------------------------ deletion is behind authentication
@@ -117,7 +128,7 @@ def test_ttl_cleanup_removes_only_idle_data_and_keeps_revoked_sessions(auth_env)
         _age(old, 100)
         assert c.post("/api/auth/logout").status_code == 200                       # revokes `token`
         assert not valid_session(token)
-        assert store.purge(ttl_hours=72) == 1
+        assert _purge_as_operator(ttl_hours=72) == 1
         assert old not in _ids() and fresh in _ids()
         assert not valid_session(token), "cleanup must never un-revoke a logged-out session"
         with persistence._connect() as conn:
@@ -130,10 +141,10 @@ def test_cap_evicts_least_recently_used_but_never_sessions_used_within_the_hour(
         ids = [_upload(c) for _ in range(3)]
         for i, d in enumerate(ids):
             _age(d, 10 - i)
-        store.purge(max_sessions=2)
+        _purge_as_operator(max_sessions=2)
         assert ids[0] not in _ids() and ids[1] in _ids() and ids[2] in _ids()
         recent = [_upload(c) for _ in range(3)]                                    # all just used
-        assert store.purge(max_sessions=1) == 2                                    # only the two aged survivors go
+        assert _purge_as_operator(max_sessions=1) == 2                             # only the two aged survivors go
         assert all(d in _ids() for d in recent) and len(_ids()) == 3               # over the cap, but protected for an hour
 
 

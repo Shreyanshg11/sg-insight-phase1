@@ -1,25 +1,36 @@
 import io
 import csv
+import os
 import re
 import zipfile
 
 from fastapi import APIRouter, UploadFile, File, Form, HTTPException, Request
 import pandas as pd
 
-from app.core.session_store import store
+from app.core.session_store import store, DatasetCapacityError, DatasetResourceLimitError
 from app.core.persistence import StorageCapacityError
 from app.core.rate_limit import limiter
 from app.models.schemas import UploadResponse
 
 router = APIRouter(prefix="/api/dataset", tags=["upload"])
 
-MAX_FILE_MB = 50
+def _limit_mb(name: str, default: int) -> int:
+    """Whole-megabyte limit from the environment; unset, invalid or non-positive values keep the default."""
+    try:
+        value = int(float(os.getenv(name, "") or default))
+    except ValueError:
+        return default
+    return value if value > 0 else default
+
+
+# Defaults suit a normal host; a small host (Render Free, 512 MB RAM) lowers them in render.yaml.
+MAX_FILE_MB = _limit_mb("SG_INSIGHT_MAX_UPLOAD_MB", 50)
 CHUNK_SIZE = 1024 * 1024
 MAX_ROWS = 1_000_000
 MAX_COLUMNS = 500
-MAX_XLSX_UNCOMPRESSED_BYTES = 250 * 1024 * 1024
+MAX_XLSX_UNCOMPRESSED_BYTES = _limit_mb("SG_INSIGHT_MAX_XLSX_UNCOMPRESSED_MB", 250) * 1024 * 1024
 MAX_FILENAME_LENGTH = 128
-MAX_DATAFRAME_MEMORY_BYTES = 512 * 1024 * 1024
+MAX_DATAFRAME_MEMORY_BYTES = _limit_mb("SG_INSIGHT_MAX_DATAFRAME_MB", 512) * 1024 * 1024
 
 
 def _safe_filename(value: str | None) -> str:
@@ -65,7 +76,7 @@ def _preflight_csv(contents: bytes) -> None:
                 raise HTTPException(status_code=413, detail=f"Dataset exceeds the {MAX_COLUMNS}-column processing limit.")
         estimated_bytes = max(0, rows - 1) * max_columns * 48
         if estimated_bytes > MAX_DATAFRAME_MEMORY_BYTES:
-            raise HTTPException(status_code=413, detail="CSV dimensions exceed the 512MB in-memory processing limit.")
+            raise HTTPException(status_code=413, detail=f"CSV dimensions exceed the {MAX_DATAFRAME_MEMORY_BYTES // (1024 * 1024)}MB in-memory processing limit.")
     except csv.Error:
         raise HTTPException(status_code=400, detail="CSV content is malformed or contains an oversized field.")
 
@@ -147,7 +158,7 @@ async def upload_dataset(
     if len(df.columns) > MAX_COLUMNS:
         raise HTTPException(status_code=413, detail=f"Dataset exceeds the {MAX_COLUMNS}-column processing limit.")
     if int(df.memory_usage(index=True, deep=True).sum()) > MAX_DATAFRAME_MEMORY_BYTES:
-        raise HTTPException(status_code=413, detail="Dataset exceeds the 512MB in-memory processing limit.")
+        raise HTTPException(status_code=413, detail=f"Dataset exceeds the {MAX_DATAFRAME_MEMORY_BYTES // (1024 * 1024)}MB in-memory processing limit.")
 
     try:
         session = store.create(
@@ -157,6 +168,10 @@ async def upload_dataset(
         )
     except StorageCapacityError as exc:
         raise HTTPException(status_code=507, detail=str(exc)) from exc
+    except DatasetCapacityError as exc:
+        raise HTTPException(status_code=503, detail=str(exc), headers={"Retry-After": "60"}) from exc
+    except DatasetResourceLimitError as exc:
+        raise HTTPException(status_code=413, detail=str(exc)) from exc
 
     return UploadResponse(
         dataset_id=session.dataset_id,

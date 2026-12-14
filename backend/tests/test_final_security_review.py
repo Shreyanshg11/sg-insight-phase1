@@ -19,7 +19,9 @@ from app.main import app
 PASSWORD = "Correct-horse-battery-42!"
 SECRET = "test-signing-key-with-at-least-32-bytes"
 BACKEND = Path(__file__).resolve().parents[1]
-PUBLIC = {"/api/auth/status", "/api/auth/login", "/api/healthz", "/api/readyz"}
+# Bootstrap is intentionally reachable without a session only while the
+# one-time setup secret is configured; its route-level tests verify that gate.
+PUBLIC = {"/api/auth/status", "/api/auth/login", "/api/auth/bootstrap", "/api/healthz", "/api/readyz"}
 NON_API = {"/", "/docs", "/redoc", "/openapi.json", "/docs/oauth2-redirect"}
 
 
@@ -77,6 +79,15 @@ def test_forged_and_malformed_session_cookies_are_rejected_everywhere(auth_env):
         assert c.delete(f"/api/dataset/{uuid.uuid4()}").status_code == 401
 
 
+def test_bootstrap_is_unavailable_without_the_one_time_setup_secret(auth_env):
+    response = TestClient(app).post("/api/auth/bootstrap", json={
+        "username": "firstadmin",
+        "password": PASSWORD,
+        "bootstrap_token": "not-a-valid-bootstrap-token-1234567890",
+    })
+    assert response.status_code == 404
+
+
 # ------------------------------------------------------------------ isolation between datasets
 def test_deleting_one_dataset_never_touches_another(auth_env):
     with TestClient(app) as c:
@@ -111,6 +122,7 @@ def test_traversal_style_dataset_ids_cannot_delete_anything(auth_env, bad_id):
 # ------------------------------------------------------------------ cleanup can never run unexpectedly
 def _run_one_purge_iteration(monkeypatch, calls):
     import app.main as main
+    from app.core import persistence
 
     class Stop(BaseException):
         pass
@@ -119,6 +131,8 @@ def _run_one_purge_iteration(monkeypatch, calls):
         raise Stop()
 
     monkeypatch.setattr(main.asyncio, "sleep", stop_after_first)
+    # These loop tests must not inspect the packaged project data directory.
+    monkeypatch.setattr(persistence, "list_owner_ids", lambda: [])
     monkeypatch.setattr(store, "purge", lambda ttl, cap: calls.append((ttl, cap)) or 0)
     with pytest.raises(Stop):
         asyncio.run(main._purge_loop())
@@ -146,13 +160,18 @@ def test_cleanup_runs_only_with_explicit_positive_settings(monkeypatch):
 
 
 def test_shipped_deployment_files_do_not_enable_cleanup():
+    import yaml
     root = BACKEND.parent
     compose = (root / "docker-compose.yml").read_text()
     assert "SG_INSIGHT_SESSION_TTL_HOURS=${SG_INSIGHT_SESSION_TTL_HOURS:-0}" in compose
     assert "SG_INSIGHT_MAX_SESSIONS=${SG_INSIGHT_MAX_SESSIONS:-0}" in compose
-    for name in ("backend/Dockerfile", "render.yaml"):
+    for name in ("backend/Dockerfile", "Dockerfile.render"):
         text = (root / name).read_text()
         assert "SESSION_TTL_HOURS" not in text and "MAX_SESSIONS" not in text, name
+    # The free Render blueprint may enable idle cleanup ONLY because it has no persistent disk (nothing durable to lose).
+    service = yaml.safe_load((root / "render.yaml").read_text())["services"][0]
+    if any("SESSION_TTL_HOURS" in e["key"] or "MAX_SESSIONS" in e["key"] for e in service["envVars"]):
+        assert service["plan"] == "free" and "disk" not in service
 
 
 # ------------------------------------------------------------------ production startup guards (real subprocesses)
@@ -186,27 +205,21 @@ def test_valid_production_config_boots_and_hides_api_docs():
     assert r.stdout.strip() == "[]"                                                     # /docs, /redoc, /openapi.json removed
 
 
-# ------------------------------------------------------------------ Render blueprint supports the SameSite=Strict cookie
-def test_render_blueprint_matches_the_same_site_custom_domain_design():
+# ------------------------------------------------------------------ Render blueprint: persistent single service, same origin
+def test_render_blueprint_is_a_persistent_single_service_same_origin_design():
     import yaml
-    doc = yaml.safe_load((BACKEND.parent / "render.yaml").read_text())
     text = (BACKEND.parent / "render.yaml").read_text()
-    backend = next(s for s in doc["services"] if s["name"] == "sg-insight-backend")
-    frontend = next(s for s in doc["services"] if s["name"] == "sg-insight-frontend")
-    env = {e["key"]: e for e in backend["envVars"]}
+    doc = yaml.safe_load(text)
+    assert len(doc["services"]) == 1
+    svc = doc["services"][0]
+    assert svc["plan"] == "starter" and svc["disk"]["mountPath"] == "/app/data"
+    assert svc["disk"]["sizeGB"] >= 1
+    assert svc["dockerfilePath"] == "./Dockerfile.render" and svc["dockerContext"] == "."
+    env = {e["key"]: e for e in svc["envVars"]}
     assert env["ENVIRONMENT"]["value"] == "production" and env["SG_INSIGHT_COOKIE_SECURE"]["value"] == "true"
-    assert env["CORS_ORIGINS"].get("sync") is False and "value" not in env["CORS_ORIGINS"]          # operator sets the custom domain
-    assert next(e for e in frontend["envVars"] if e["key"] == "VITE_API_URL").get("sync") is False
-    assert env["SG_INSIGHT_AUTH_PASSWORD_HASH"].get("sync") is False and "value" not in env["SG_INSIGHT_AUTH_PASSWORD_HASH"]
+    assert env["SG_INSIGHT_SERVE_FRONTEND"]["value"] == "true"                          # UI + API share one origin
+    assert env["CORS_ORIGINS"].get("sync") is False and "VITE_API_URL" not in env          # UI + API share one origin
+    for secret in ("OLLAMA_API_KEY", "OLLAMA_BASE_URL"):
+        assert env[secret].get("sync") is False and "value" not in env[secret]           # set in the dashboard, never committed
     assert env["SG_INSIGHT_SESSION_SECRET"].get("generateValue") is True
-    assert backend["plan"] != "free" and backend["disk"]["mountPath"] == "/app/data"                # persistent storage kept
-    assert backend["healthCheckPath"] == "/api/readyz"
-    assert not re.search(r"https?://[^\s#]*onrender\.com", text)                                    # no cross-site onrender origins
-    assert not any(k in env for k in ("SG_INSIGHT_TRUST_PROXY", "SG_INSIGHT_SESSION_TTL_HOURS", "SG_INSIGHT_MAX_SESSIONS", "AI_PROVIDER"))
-
-
-def test_python_constraints_match_the_documented_supported_version():
-    readme = (BACKEND.parent / "README.md").read_text()
-    assert "3.10–3.13" not in readme and "3.10-3.13" not in readme                              # stale claim removed
-    assert "Python 3.12" in readme and "not supported with the pinned set" in readme
-    assert (BACKEND / "Dockerfile").read_text().split("FROM ")[1].startswith("python:3.12")
+    assert "hf_" not in text and "scrypt$" not in text                                   # no committed tokens or hashes

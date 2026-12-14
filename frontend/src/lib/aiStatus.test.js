@@ -39,3 +39,12 @@ test("provider label reflects Ollama and unknown status", () => {
   assert.equal(getAiProviderLabel({ loading: true }), "AI Provider");
   assert.equal(getAiProviderLabel(null), "AI Provider");
 });
+
+test("Cloudflare is never reported as Ollama", () => {
+  const ok = describeAiStatus({ provider: "cloudflare", connected: true, model_available: true, status: "configured", model: "@cf/m" });
+  assert.deepEqual([ok.tone, ok.headline], ["ready", "Cloudflare AI configured - @cf/m"]);
+  const bad = describeAiStatus({ provider: "cloudflare", connected: false, status: "misconfigured", message: "Credentials missing." });
+  assert.deepEqual([bad.tone, bad.headline, bad.detail], ["error", "Cloudflare AI configuration needs attention", "Credentials missing."]);
+  assert.equal(getAiProviderLabel({ provider: "cloudflare" }), "Cloud AI \u00b7 Cloudflare Workers AI");
+  assert.ok(!/ollama/i.test(JSON.stringify([ok, bad])));
+});

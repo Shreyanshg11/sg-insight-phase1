@@ -18,6 +18,48 @@ def configured_auth(monkeypatch, tmp_path):
     persistence.init_db()
 
 
+@pytest.fixture
+def configured_multi_user(monkeypatch, tmp_path):
+    from app.core import persistence
+
+    monkeypatch.delenv("SG_INSIGHT_AUTH_PASSWORD_HASH", raising=False)
+    monkeypatch.setenv("SG_INSIGHT_SESSION_SECRET", "multi-user-test-signing-key-at-least-32-bytes")
+    monkeypatch.delenv("SG_INSIGHT_COOKIE_SECURE", raising=False)
+    monkeypatch.setattr(persistence, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(persistence, "DB_PATH", tmp_path / "sessions.db")
+    monkeypatch.setattr(persistence, "VERSIONS_DIR", tmp_path / "versions")
+    persistence.init_db()
+    alice = persistence.create_user("alice", hash_password("Alice-secure-password-2026!"))
+    bob = persistence.create_user("bob", hash_password("Bob-secure-password-2026!"))
+    return {"alice": alice, "bob": bob}
+
+
+@pytest.fixture
+def configured_bootstrap(monkeypatch, tmp_path):
+    from app.core import persistence
+
+    monkeypatch.delenv("SG_INSIGHT_AUTH_PASSWORD_HASH", raising=False)
+    monkeypatch.setenv("SG_INSIGHT_SESSION_SECRET", "bootstrap-test-signing-key-with-at-least-32-bytes")
+    monkeypatch.setenv("SG_INSIGHT_BOOTSTRAP_TOKEN", "one-time-bootstrap-token-keep-private-1234567890")
+    monkeypatch.delenv("SG_INSIGHT_COOKIE_SECURE", raising=False)
+    monkeypatch.setattr(persistence, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(persistence, "DB_PATH", tmp_path / "sessions.db")
+    monkeypatch.setattr(persistence, "VERSIONS_DIR", tmp_path / "versions")
+    return persistence
+
+
+def _login_account(client, username, password):
+    response = client.post("/api/auth/login", json={"username": username, "password": password})
+    assert response.status_code == 200, response.text
+    return response
+
+
+def _upload_csv(client, name="sales.csv"):
+    response = client.post("/api/dataset/upload", files={"file": (name, b"region,revenue\nnorth,10\nsouth,20\n", "text/csv")})
+    assert response.status_code == 200, response.text
+    return response.json()["dataset_id"]
+
+
 def test_api_requires_login_and_cookie_is_httponly(configured_auth):
     with TestClient(app) as client:
         assert client.get("/api/dataset/samples").status_code == 401
@@ -140,3 +182,91 @@ def test_new_ml_endpoints_require_login(configured_auth):
         assert client.post("/api/dataset/ml/report", json=report).status_code == 401
         assert client.post("/api/auth/login", json={"password": "Correct-horse-battery-42!"}).status_code == 200
         assert client.post("/api/dataset/ml/predict", json=body).status_code == 404   # authenticated: reaches the handler
+
+
+def test_two_accounts_isolate_dataset_reads_versions_mutations_models_copilot_and_reports(configured_multi_user):
+    from app.core import persistence
+    users = configured_multi_user
+    with TestClient(app) as alice, TestClient(app) as bob:
+        _login_account(alice, "alice", "Alice-secure-password-2026!")
+        _login_account(bob, "bob", "Bob-secure-password-2026!")
+        alice_id = _upload_csv(alice, "alice.csv")
+        bob_id = _upload_csv(bob, "bob.csv")
+        assert alice_id != bob_id
+        assert alice.get(f"/api/dataset/{alice_id}/profile").status_code == 200
+        assert bob.get(f"/api/dataset/{bob_id}/profile").status_code == 200
+        with persistence._connect() as conn:
+            assert conn.execute("SELECT owner_id FROM sessions WHERE dataset_id=?", (alice_id,)).fetchone()[0] == users["alice"]["user_id"]
+            assert conn.execute("SELECT owner_id FROM sessions WHERE dataset_id=?", (bob_id,)).fetchone()[0] == users["bob"]["user_id"]
+
+        assert bob.get(f"/api/dataset/{alice_id}/profile").status_code == 404
+        assert bob.get(f"/api/dataset/{alice_id}/versions").status_code == 404
+        assert bob.post(f"/api/dataset/{alice_id}/versions/1/restore").status_code == 404
+        assert bob.delete(f"/api/dataset/{alice_id}").status_code == 404
+        assert bob.post("/api/dataset/report", json={"dataset_id": alice_id}).status_code == 404
+        assert bob.post("/api/dataset/ml/predict", json={"dataset_id": alice_id, "rows": [{"revenue": 1}]}).status_code == 404
+        assert bob.post("/api/copilot/message", json={"dataset_id": alice_id, "message": "Summarize this dataset"}).status_code == 404
+        assert alice.get(f"/api/dataset/{alice_id}/profile").status_code == 200
+
+        # Logout revokes the account's signed session immediately.
+        assert alice.post("/api/auth/logout").status_code == 200
+        assert alice.get(f"/api/dataset/{alice_id}/profile").status_code == 401
+
+
+def test_concurrent_accounts_do_not_share_request_owner_context(configured_multi_user):
+    from concurrent.futures import ThreadPoolExecutor
+    with TestClient(app) as alice, TestClient(app) as bob:
+        _login_account(alice, "alice", "Alice-secure-password-2026!")
+        _login_account(bob, "bob", "Bob-secure-password-2026!")
+        alice_id = _upload_csv(alice, "alice.csv")
+        bob_id = _upload_csv(bob, "bob.csv")
+
+        def request(client, dataset_id):
+            return client.get(f"/api/dataset/{dataset_id}/profile").status_code
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            futures = [pool.submit(request, alice, alice_id) if n % 4 == 0 else
+                       pool.submit(request, alice, bob_id) if n % 4 == 1 else
+                       pool.submit(request, bob, bob_id) if n % 4 == 2 else
+                       pool.submit(request, bob, alice_id) for n in range(40)]
+            statuses = [future.result() for future in futures]
+        assert statuses == [200 if n % 4 in (0, 2) else 404 for n in range(40)]
+
+
+def test_legacy_datasets_are_quarantined_until_explicit_mapping(configured_multi_user, monkeypatch):
+    import uuid
+    from app.core import persistence
+
+    legacy_id = str(uuid.uuid4())
+    with persistence._connect() as conn:
+        conn.execute("""INSERT INTO sessions
+            (dataset_id, owner_id, filename, investigation_goal, goal_keywords, pinned_charts, version_count, created_at)
+            VALUES (?, NULL, 'legacy.csv', NULL, '[]', '[]', 1, '2025-01-01T00:00:00+00:00')""", (legacy_id,))
+
+    def must_not_unpickle(_file):
+        raise AssertionError("Unowned legacy versions must not be deserialized.")
+
+    monkeypatch.setattr(persistence.pickle, "load", must_not_unpickle)
+    assert persistence.list_unowned_sessions() == [legacy_id]
+    assert persistence.load_session_data(legacy_id, owner_id=configured_multi_user["alice"]["user_id"]) is None
+    assert persistence.assign_unowned_session(legacy_id, configured_multi_user["alice"]["user_id"])
+    assert not persistence.assign_unowned_session(legacy_id, configured_multi_user["bob"]["user_id"])
+
+
+def test_first_account_bootstrap_is_single_use_and_returns_scoped_session(configured_bootstrap):
+    from app.core import auth
+    with TestClient(app) as client:
+        status = client.get("/api/auth/status").json()
+        assert status["enabled"] and not status["authenticated"] and status["login_mode"] == "bootstrap"
+        body = {"username": "firstadmin", "password": "First-admin-secure-password-2026!",
+                "bootstrap_token": "one-time-bootstrap-token-keep-private-1234567890"}
+        invalid = {**body, "bootstrap_token": "incorrect-bootstrap-token-long-enough"}
+        assert client.post("/api/auth/bootstrap", json=invalid).status_code == 404
+        created = client.post("/api/auth/bootstrap", json=body)
+        assert created.status_code == 200
+        token = client.cookies.get(COOKIE_NAME)
+        assert token and auth.authenticated_user_id(token)
+        assert "httponly" in created.headers["set-cookie"].lower()
+        assert client.get("/api/auth/status").json()["username"] == "firstadmin"
+        assert client.post("/api/auth/bootstrap", json=body).status_code == 404
+        assert client.post("/api/auth/register", json=body).status_code == 404

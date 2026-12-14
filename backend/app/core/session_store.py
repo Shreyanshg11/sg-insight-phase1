@@ -8,7 +8,9 @@ add/remove) writes straight through to disk, and a session missing from the
 in-memory cache is lazily loaded from disk on first access — so restarting
 the backend process doesn't lose datasets, only the in-memory cache of them.
 """
+import contextlib
 import logging
+import threading
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -23,10 +25,34 @@ MAX_SESSION_VERSIONS = 100
 MAX_SESSION_MEMORY_BYTES = int(os.getenv("SG_INSIGHT_MAX_SESSION_MEMORY_MB", "768")) * 1024 * 1024
 
 
+def _env_float(name: str, default: float) -> float:
+    try:
+        value = float(os.getenv(name, "") or default)
+    except ValueError:
+        return default
+    return value if value >= 0 else default
+
+
+# Memory budget for ALL datasets held in RAM (0 = off). Least-recently-used sessions are unloaded (their data stays on disk
+# and reloads on next use) to make room; a new dataset that cannot fit at all is rejected.
+MAX_TOTAL_MEMORY_BYTES = int(_env_float("SG_INSIGHT_MAX_TOTAL_MEMORY_MB", 0) * 1024 * 1024)
+# At the SG_INSIGHT_MAX_SESSIONS cap a new dataset may only replace sessions idle at least this long; otherwise it is refused.
+EVICT_MIN_IDLE_SECONDS = _env_float("SG_INSIGHT_EVICT_MIN_IDLE_MINUTES", 15) * 60
+
+
+def _frame_bytes(df: pd.DataFrame) -> int:
+    return int(df.memory_usage(index=True, deep=True).sum())
+
+
+class DatasetCapacityError(ValueError):
+    """The server is temporarily full (nothing can be evicted safely). Retry later; not the caller's fault."""
+
+
 class DatasetResourceLimitError(ValueError):
     """A dataset session would exceed configured memory/history limits."""
 
 from app.core import model_cache, persistence
+from app.core.request_identity import current_owner_id
 
 # Small stopword list for pulling candidate "topic" words out of a free-text
 # investigation goal (e.g. "find why revenue dropped" -> {"revenue", "dropped"}).
@@ -72,6 +98,7 @@ class DatasetSession:
     versions: List[pd.DataFrame] = field(default_factory=list)  # index 0 = original
     log: List[ActionLogEntry] = field(default_factory=list)
     pinned_charts: List[dict] = field(default_factory=list)  # Dashboard Builder (#17) chart specs
+    owner_id: str = "local"
 
     def _persist(self, write_current_version: bool = False):
         persistence.save_session(self, write_current_version=write_current_version)
@@ -84,22 +111,33 @@ class DatasetSession:
     def version_number(self) -> int:
         return len(self.versions)  # V1 = original, V2 = first cleaning action, ...
 
+    def memory_bytes(self) -> int:
+        """Approximate RAM held by this session's versions (cached until the version list changes)."""
+        key = tuple(id(version) for version in self.versions)
+        if getattr(self, "_mem_key", None) != key:
+            self._mem_bytes = sum(_frame_bytes(version) for version in self.versions)
+            self._mem_key = key
+        return self._mem_bytes
+
     def push_version(self, df: pd.DataFrame, log_entry: ActionLogEntry):
-        if self.version_number >= MAX_SESSION_VERSIONS:
-            raise DatasetResourceLimitError(f"A dataset can retain at most {MAX_SESSION_VERSIONS} versions.")
-        estimated = sum(int(version.memory_usage(index=True, deep=True).sum()) for version in self.versions)
-        estimated += int(df.memory_usage(index=True, deep=True).sum())
-        if estimated > MAX_SESSION_MEMORY_BYTES:
-            limit_mb = MAX_SESSION_MEMORY_BYTES // (1024 * 1024)
-            raise DatasetResourceLimitError(f"Dataset version history exceeds the {limit_mb}MB memory limit. Export or undo older work before continuing.")
-        self.versions.append(df)
-        self.log.append(log_entry)
-        try:
-            self._persist(write_current_version=True)
-        except Exception:
-            self.versions.pop()
-            self.log.pop()
-            raise
+        owner = getattr(self, "_owner", None)       # the SessionStore that registered this session (None for a standalone object)
+        with (owner._capacity_lock if owner is not None else contextlib.nullcontext()):
+            if self.version_number >= MAX_SESSION_VERSIONS:
+                raise DatasetResourceLimitError(f"A dataset can retain at most {MAX_SESSION_VERSIONS} versions.")
+            new_bytes = _frame_bytes(df)
+            if self.memory_bytes() + new_bytes > MAX_SESSION_MEMORY_BYTES:
+                limit_mb = MAX_SESSION_MEMORY_BYTES // (1024 * 1024)
+                raise DatasetResourceLimitError(f"Dataset version history exceeds the {limit_mb}MB memory limit. Export or undo older work before continuing.")
+            if owner is not None:
+                owner._reserve_for_growth(self, new_bytes)   # server-wide budget, checked BEFORE anything is committed
+            self.versions.append(df)
+            self.log.append(log_entry)
+            try:
+                self._persist(write_current_version=True)
+            except Exception:
+                self.versions.pop()
+                self.log.pop()
+                raise
 
     def undo(self) -> bool:
         if len(self.versions) <= 1:
@@ -169,6 +207,7 @@ class SessionStore:
     def __init__(self):
         self._sessions: Dict[str, DatasetSession] = {}
         self._last_touch: Dict[str, float] = {}
+        self._capacity_lock = threading.RLock()
         persistence.init_db()
         persistence.ensure_schema()
 
@@ -183,18 +222,23 @@ class SessionStore:
 
     def delete(self, dataset_id: str) -> bool:
         """Delete a dataset everywhere (memory and disk). True if it existed."""
-        if self.get(dataset_id) is None:
-            return False
+        try:
+            if self.get(dataset_id) is None:
+                return False
+        except DatasetResourceLimitError:      # too big to open here, but its owner can still delete it
+            if persistence.load_session_data(dataset_id, owner_id=current_owner_id()) is None:
+                return False
         self._sessions.pop(dataset_id, None)
         self._last_touch.pop(dataset_id, None)
         model_cache.pop(dataset_id)
-        persistence.delete_session(dataset_id)
+        persistence.delete_session(dataset_id, owner_id=current_owner_id())
         return True
 
     def purge(self, ttl_hours: float = 0, max_sessions: int = 0) -> int:
         """Delete datasets idle longer than ttl_hours and, beyond max_sessions, the least recently used.
         0 disables a rule (the default), so nothing is ever removed unless an operator opts in."""
-        activity = persistence.list_activity()
+        owner_id = current_owner_id()
+        activity = persistence.list_activity(owner_id=owner_id)
         doomed: list[str] = []
         if ttl_hours and ttl_hours > 0:
             cutoff = datetime.now(timezone.utc) - timedelta(hours=max(float(ttl_hours), self.MIN_IDLE_HOURS))
@@ -209,23 +253,88 @@ class SessionStore:
             self._sessions.pop(d, None)
             self._last_touch.pop(d, None)
             model_cache.pop(d)
-            if persistence.delete_session(d):
+            if persistence.delete_session(d, owner_id=owner_id):
                 removed += 1
         return removed
 
+    def _unload_to_fit(self, extra_bytes: int, keep: Optional[str] = None) -> None:
+        """Unload least-recently-used sessions from RAM until `extra_bytes` fit in the memory budget. Unloading deletes
+        nothing: every change is written through to disk, and get() reloads a session on demand."""
+        budget = MAX_TOTAL_MEMORY_BYTES
+        if budget <= 0:
+            return
+        candidates = sorted((s for s in self._sessions.values() if s.dataset_id != keep),
+                            key=lambda s: self._last_touch.get(s.dataset_id, -1e9))
+        used = sum(s.memory_bytes() for s in self._sessions.values())
+        for session in candidates:
+            if used + extra_bytes <= budget:
+                break
+            used -= session.memory_bytes()
+            self._sessions.pop(session.dataset_id, None)
+            self._last_touch.pop(session.dataset_id, None)
+
+    def _reserve_for_growth(self, session: "DatasetSession", added_bytes: int) -> None:
+        """Make the server-wide memory budget hold one more version of `session` (caller holds _capacity_lock). Only OTHER
+        sessions are ever unloaded (RAM only, their data stays on disk); `session` itself is never evicted or deleted. If
+        the grown history cannot fit even alone, the new version is refused and nothing about `session` has changed."""
+        budget = MAX_TOTAL_MEMORY_BYTES
+        if budget <= 0:
+            return
+        own = session.memory_bytes() + added_bytes
+        if own > budget:
+            raise DatasetResourceLimitError(
+                f"Dataset version history exceeds the {budget // (1024 * 1024)}MB server memory budget. "
+                "Export or undo older work before continuing.")
+        registered = self._sessions.get(session.dataset_id) is session
+        self._unload_to_fit(added_bytes + (0 if registered else session.memory_bytes()), keep=session.dataset_id)
+
+    def _make_room(self, new_bytes: int) -> None:
+        if MAX_TOTAL_MEMORY_BYTES > 0:
+            if new_bytes > MAX_TOTAL_MEMORY_BYTES:
+                raise DatasetResourceLimitError(
+                    f"This dataset is too large for this server (memory budget {MAX_TOTAL_MEMORY_BYTES // (1024 * 1024)}MB).")
+            self._unload_to_fit(new_bytes)
+        cap = int(_env_float("SG_INSIGHT_MAX_SESSIONS", 0))
+        if cap > 0:
+            owner_id = current_owner_id()
+            activity = persistence.list_activity(owner_id=owner_id)      # oldest first for this owner
+            if len(activity) >= cap:
+                floor = datetime.now(timezone.utc) - timedelta(seconds=EVICT_MIN_IDLE_SECONDS)
+                idle = [d for d, last in activity if datetime.fromisoformat(last) < floor]
+                needed = len(activity) - cap + 1
+                if len(idle) < needed:                                  # never delete a dataset someone is actively using
+                    raise DatasetCapacityError("The demo is at capacity right now. Please try again in a few minutes.")
+                for d in idle[:needed]:
+                    self._sessions.pop(d, None)
+                    self._last_touch.pop(d, None)
+                    model_cache.pop(d)
+                    persistence.delete_session(d)
+
     def create(self, filename: str, df: pd.DataFrame, investigation_goal: Optional[str] = None) -> DatasetSession:
+        new_bytes = _frame_bytes(df)
+        if new_bytes > MAX_SESSION_MEMORY_BYTES:
+            raise DatasetResourceLimitError(
+                f"This dataset is too large for this server (limit {MAX_SESSION_MEMORY_BYTES // (1024 * 1024)}MB in memory).")
+        with self._capacity_lock:
+            self._make_room(new_bytes)
+            return self._create_locked(filename, df, investigation_goal)
+
+    def _create_locked(self, filename: str, df: pd.DataFrame, investigation_goal: Optional[str]) -> DatasetSession:
         dataset_id = str(uuid.uuid4())
         session = DatasetSession(
             dataset_id=dataset_id, filename=filename,
             investigation_goal=investigation_goal,
             goal_keywords=_extract_goal_keywords(investigation_goal),
-            versions=[df],
+            versions=[df], owner_id=current_owner_id(),
         )
+        session._owner = self
         self._sessions[dataset_id] = session
+        self._last_touch[dataset_id] = time.monotonic()               # a new dataset is the most recently used, not the oldest
         try:
             session._persist(write_current_version=True)  # write-through immediately, so even an un-touched upload survives a restart
         except Exception:
             self._sessions.pop(dataset_id, None)
+            self._last_touch.pop(dataset_id, None)
             raise
         return session
 
@@ -238,11 +347,15 @@ class SessionStore:
         except (ValueError, TypeError, AttributeError):
             return None
 
+        owner_id = current_owner_id()
         if dataset_id in self._sessions:
+            session = self._sessions[dataset_id]
+            if session.owner_id != owner_id:
+                return None
             self._touch(dataset_id)
-            return self._sessions[dataset_id]
+            return session
 
-        loaded = persistence.load_session_data(dataset_id)
+        loaded = persistence.load_session_data(dataset_id, owner_id=owner_id)
         if loaded is None:
             return None
 
@@ -254,8 +367,21 @@ class SessionStore:
             versions=loaded["versions"],
             log=[ActionLogEntry(**entry) for entry in loaded["log"]],
             pinned_charts=loaded["pinned_charts"],
+            owner_id=loaded["owner_id"],
         )
-        self._sessions[dataset_id] = session
+        if MAX_TOTAL_MEMORY_BYTES > 0:
+            needed = session.memory_bytes()                            # every retained version, measured BEFORE it is registered
+            if needed > MAX_TOTAL_MEMORY_BYTES:
+                # It can never fit, so it is neither cached nor registered, and its saved data is left exactly as it is
+                # (no touch, no delete): the operator can raise the budget or the owner can delete it.
+                mb = 1024 * 1024
+                raise DatasetResourceLimitError(
+                    f"This dataset's saved history needs about {-(-needed // mb)}MB, more than the {MAX_TOTAL_MEMORY_BYTES // mb}MB "
+                    "server memory budget, so it cannot be opened. Delete it or ask the operator to raise the limit.")
+        session._owner = self
+        with self._capacity_lock:
+            self._sessions[dataset_id] = session
+            self._unload_to_fit(0, keep=dataset_id)                    # a reload counts against the memory budget too
         self._touch(dataset_id)
         return session
 

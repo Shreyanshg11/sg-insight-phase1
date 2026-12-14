@@ -90,6 +90,27 @@ class TestDeterministicAnswer:
         assert out["unverified_figures"] == [] and out["grounded"] is True and out["proposed_action"] is None
         assert len(fake.calls) == 2 and not any(c["json_mode"] for c in fake.calls)         # no model-written figures at all
 
+    def test_segment_average_uses_each_groups_mean_not_the_overall_mean(self, monkeypatch):
+        df = pd.DataFrame({"Segment": ["A"] * 10 + ["B"] * 10, "Monetary": [10.0] * 10 + [90.0] * 10})
+        out, _ = run_turn(monkeypatch, df,
+                          [tool_call(operation="mean", value_column="Monetary", group_by=["Segment"]), DRAFT],
+                          message="Compare average Monetary by Segment")
+
+        assert "### Verified segment findings" in out["reply"]
+        assert "| A | 10 | 10 |" in out["reply"] and "| B | 90 | 10 |" in out["reply"]
+        assert "| A | 50 |" not in out["reply"] and "| B | 50 |" not in out["reply"]
+        assert out["grounded"] is True and out["unverified_figures"] == []
+
+    def test_overall_stat_cannot_support_an_unavailable_segment_number(self, monkeypatch):
+        overall = {"message": {"role": "assistant", "content": "Segment A average is 50.", "tool_calls": [
+            {"function": {"name": "get_column_stats", "arguments": {"column": "Monetary"}}}]}}
+        df = pd.DataFrame({"Segment": ["A"] * 10 + ["B"] * 10, "Monetary": [10.0] * 10 + [90.0] * 10})
+        out, _ = run_turn(monkeypatch, df, [overall, DRAFT], message="What is average Monetary in each Segment?")
+
+        assert "could not verify" in out["reply"]
+        assert "50" not in out["reply"] and "10" not in out["reply"] and "90" not in out["reply"]
+        assert out["grounded"] is True and out["unverified_figures"] == []
+
     def test_digits_inside_real_labels_do_not_trigger_false_alarms_end_to_end(self, monkeypatch):
         df = pd.DataFrame({"zone": ["Zone 12", "Zone 12", "2024-Q3", "Zone 7"], "revenue": [10.5, 20.25, 7.0, 3.0]})
         out, _ = run_turn(monkeypatch, df, [tool_call(value_column="revenue", group_by=["zone"]), DRAFT], message="Revenue by zone?")
@@ -300,3 +321,95 @@ class TestLogLinesArePrintedOncePerEvent:
 
     def test_the_module_attaches_exactly_one_handler_of_this_kind(self):
         assert [type(h).__name__ for h in logging.getLogger("sg_insight").handlers] == ["_OncePerEventHandler"]
+
+
+class TestUngroupedTotalAnswer:
+    """'What is the total Revenue?' is answered from one tool call with no group_by, without asking for a grouping column."""
+    def test_total_question_gets_a_grounded_deterministic_answer(self, monkeypatch):
+        df = case_variant_df()
+        expected = round(sum(float(v) for v in df["revenue"]), 6)
+        out, fake = run_turn(monkeypatch, df, [tool_call(value_column="revenue"), DRAFT], message="What is the total Revenue?")
+        assert ce._fmt_number(expected) in out["reply"] and "Total revenue" in out["reply"]
+        assert "group" not in out["reply"].lower().replace("grouped", "") and "|" not in out["reply"]
+        assert not any(c["json_mode"] for c in fake.calls)             # built from the tool result, the model wrote nothing
+
+    def test_ungrouped_result_passes_the_existing_report_and_grounding_helpers(self):
+        _, dispatch = ce._get_tools_and_dispatch(case_variant_df(), [], None)
+        result = dispatch[TOOL]({"value_column": "revenue"})
+        assert ce._valid_grouped_results({TOOL: [ce._compact_result(TOOL, result)]}) == [result]
+        reply, claims = ce._render_grouped_report([result])
+        assert ce._fmt_number(result["grand_total"]) in reply and ce._fmt_number(result["grand_total"]) in claims
+
+
+# ---------------------------------------------------------------- "Revenue by Region": the tool-call limit regression
+def six_row_df():
+    return pd.DataFrame({"Region": ["North", "South", "North", "East", "South", "East"], "Revenue": [100, 200, 150, 250, 300, 100]})
+
+
+GOOD = {"value_column": "Revenue", "group_by": ["Region"]}
+EXPECTED_ROWS = [["South", "500", "2"], ["East", "350", "2"], ["North", "250", "2"]]
+
+
+class TestRevenueByRegionTerminates:
+    def test_a_model_repeating_the_same_successful_call_gets_the_table_not_the_limit_error(self, monkeypatch):
+        out, fake = run_turn(monkeypatch, six_row_df(), [tool_call(**GOOD)] * 6, message="Show total Revenue by Region")
+        assert table_rows(out["reply"]) == EXPECTED_ROWS and out["grounded"] is True
+        assert len(fake.calls) == 2                                    # one real call, one repeat, then it stops asking
+
+    def test_a_repeat_next_to_a_new_call_is_answered_with_a_note_and_the_new_call_still_runs(self, monkeypatch):
+        mixed = {"message": {"role": "assistant", "content": "", "tool_calls": [
+            {"function": {"name": TOOL, "arguments": GOOD}}, {"function": {"name": "get_session_summary", "arguments": {}}}]}}
+        out, fake = run_turn(monkeypatch, six_row_df(), [tool_call(**GOOD), mixed, DRAFT])
+        assert table_rows(out["reply"]) == EXPECTED_ROWS and len(fake.calls) == 3
+        tool_messages = [m for m in fake.calls[2]["messages"] if m["role"] == "tool"]
+        assert len(tool_messages) == 3 and "already made" in tool_messages[1]["content"]
+        assert "column_names" in tool_messages[2]["content"] or "row" in tool_messages[2]["content"]
+
+    def test_the_repeat_is_not_executed_or_counted_twice(self, monkeypatch, caplog):
+        with caplog.at_level(logging.INFO, logger="sg_insight.copilot"):
+            run_turn(monkeypatch, six_row_df(), [tool_call(**GOOD)] * 6)
+        assert sum("tool get_grouped_aggregation args=" in r.getMessage() for r in caplog.records) == 1
+        assert any("repeated an earlier successful call" in r.getMessage() for r in caplog.records)
+
+    def test_group_by_sent_as_a_json_array_string_is_understood(self):
+        _, dispatch = ce._get_tools_and_dispatch(six_row_df(), [], None)
+        as_text = dispatch[TOOL]({"value_column": "Revenue", "group_by": '["Region"]'})
+        assert "error" not in as_text and as_text == dispatch[TOOL](GOOD)
+        assert dispatch[TOOL]({"value_column": "Revenue", "group_by": "Region"}) == as_text          # plain string still works
+        assert "error" in dispatch[TOOL]({"value_column": "Revenue", "group_by": "[broken"})
+
+    def test_a_wrong_column_error_names_the_valid_column_so_the_model_can_correct_itself(self):
+        _, dispatch = ce._get_tools_and_dispatch(six_row_df(), [], None)
+        error = dispatch[TOOL]({"value_column": "Revenue", "group_by": ["region"]})["error"]
+        assert "No column named 'region'" in error and "Did you mean 'Region'?" in error and "'Region', 'Revenue'" in error
+        assert "Did you mean" not in dispatch[TOOL]({"value_column": "Revenue", "group_by": ["zzz"]})["error"]
+
+    def test_the_error_reaches_the_model_and_a_model_that_reads_it_recovers(self, monkeypatch):
+        seen = []
+
+        async def model(messages, *, tools=None, json_mode=False, temperature=0.2, max_tokens=None):
+            seen.append(json.loads(json.dumps(messages, default=str)))
+            last = messages[-1]
+            if last["role"] == "tool" and "Did you mean 'Region'" in last["content"]:
+                return tool_call(**GOOD)
+            if last["role"] == "tool" and '"grand_total"' in last["content"]:
+                return DRAFT
+            return tool_call(value_column="Revenue", group_by=["region"])
+
+        monkeypatch.setattr(ce, "ollama_chat", model)
+        out = asyncio.run(ce.send_message(df=six_row_df(), goal_keywords=[], investigation_goal=None,
+                                          message="Show total Revenue by Region", history=[]))
+        assert table_rows(out["reply"]) == EXPECTED_ROWS and len(seen) == 3
+        assert json.loads(seen[1][-1]["content"])["error"].startswith("No column named 'region'")   # the error was sent back as a tool message
+
+    def test_step_budget_used_up_after_a_verified_result_still_delivers_it(self, monkeypatch):
+        bad = [tool_call(value_column="Revenue", group_by=[name]) for name in ("region", "REGION", "Regions", "reg", "r")]
+        out, fake = run_turn(monkeypatch, six_row_df(), [tool_call(**GOOD)] + bad)
+        assert table_rows(out["reply"]) == EXPECTED_ROWS and out["grounded"] is True and len(fake.calls) == ce.MAX_TOOL_STEPS
+
+    def test_without_any_verified_result_the_original_limit_error_is_kept(self, monkeypatch):
+        steps = [tool_call(value_column="Revenue", group_by=[name]) for name in ("a", "b", "c", "d", "e", "f")]
+        with pytest.raises(RuntimeError, match="tool-call limit"):
+            run_turn(monkeypatch, six_row_df(), steps)
+        with pytest.raises(RuntimeError, match="tool-call limit"):                    # the SAME failing call is still not "succeeded"
+            run_turn(monkeypatch, six_row_df(), [tool_call(value_column="Revenue", group_by=["nope"])] * 6)

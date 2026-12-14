@@ -1,4 +1,4 @@
-"""Copilot tool get_grouped_aggregation: read-only SUM of a numeric column per group of categorical columns."""
+"""Copilot grouped aggregation: read-only COUNT/SUM/MEAN/MIN/MAX operations."""
 import asyncio
 import copy
 import json
@@ -54,10 +54,10 @@ class TestRegistration:
         assert TOOL in names and callable(dispatch[TOOL])
         assert set(names) == set(dispatch)                                    # definitions and dispatch stay in sync
         function = next(t["function"] for t in tools if t["function"]["name"] == TOOL)
-        assert function["parameters"]["required"] == ["value_column", "group_by"]
-        assert function["parameters"]["properties"]["operation"]["enum"] == ["sum"]
+        assert function["parameters"]["required"] == ["operation"]
+        assert function["parameters"]["properties"]["operation"]["enum"] == list(ce.GROUPED_OPERATIONS)
         assert function["parameters"]["properties"]["group_by"]["type"] == "array"
-        assert "Read-only" in function["description"]
+        assert "Never sum an ID" in function["description"]
 
     def test_existing_tools_are_still_registered(self):
         _, dispatch = dispatch_for(sales_df())
@@ -168,9 +168,6 @@ class TestInvalidInput:
         (dict(value_column="note", group_by=["region"]), "not a numeric column"),
         (dict(value_column="region", group_by=["product"]), "not a numeric column"),
         (dict(value_column="returned", group_by=["region"]), "not a numeric column"),
-        (dict(value_column="revenue", group_by=[]), "non-empty list"),
-        (dict(value_column="revenue"), "non-empty list"),
-        (dict(value_column="revenue", group_by=None), "non-empty list"),
         (dict(value_column="revenue", group_by=5), "non-empty list"),
         (dict(value_column="revenue", group_by=[1]), "non-empty list"),
         (dict(value_column="revenue", group_by=["region", "region"]), "more than once"),
@@ -211,13 +208,45 @@ class TestInvalidInput:
 
 
 class TestUnsupportedOperations:
-    @pytest.mark.parametrize("operation", ["mean", "avg", "count", "min", "max", "median", "sum;drop", "", "  ", 123, ["sum"], "SUMS"])
-    def test_only_sum_is_supported(self, operation):
+    @pytest.mark.parametrize("operation", ["avg", "median", "sum;drop", "", "  ", 123, ["sum"], "SUMS"])
+    def test_unknown_operation_is_rejected(self, operation):
         out = call(sales_df(), value_column="revenue", group_by=["region"], operation=operation)
-        assert set(out) == {"error"} and "Unsupported operation" in out["error"] and "Supported operations: sum." in out["error"]
+        assert set(out) == {"error"} and "Unsupported operation" in out["error"] and "mean" in out["error"]
 
-    def test_the_supported_operation_list_is_just_sum(self):
-        assert ce.GROUPED_OPERATIONS == ("sum",)
+    def test_supported_aggregate_operations(self):
+        assert ce.GROUPED_OPERATIONS == ("count", "distinct_count", "sum", "mean", "min", "max")
+
+
+class TestCustomerCountsAndMeasures:
+    def test_total_customer_count_uses_rows_not_customer_id_sum(self):
+        df = pd.DataFrame({"CustomerID": range(1, 5863), "Monetary": np.arange(5862, dtype=float)})
+        result = call(df, operation="count")
+        assert result["grand_total"] == result["aggregate_value"] == 5862
+        assert result["rows_used"] == 5862
+        assert "sum" not in result["groups"][0]
+
+    def test_segment_customer_count_counts_records_per_segment(self):
+        df = pd.DataFrame({"CustomerID": [101, 102, 103, 104], "Segment": ["A", "A", "B", "B"],
+                           "Monetary": [10.0, 20.0, 30.0, 40.0]})
+        result = call(df, operation="count", group_by=["Segment"])
+        assert {g["group"]["Segment"]: g["value"] for g in result["groups"]} == {"A": 2, "B": 2}
+        assert result["grand_total"] == 4 and result["rows_used"] == 4
+
+    def test_distinct_customer_count_handles_repeated_entity_rows(self):
+        df = pd.DataFrame({"CustomerID": [1, 1, 2, 3], "Segment": ["A", "A", "A", "B"]})
+        result = call(df, operation="distinct_count", value_column="CustomerID", group_by=["Segment"])
+        assert {g["group"]["Segment"]: g["distinct_count"] for g in result["groups"]} == {"A": 2, "B": 1}
+        assert result["rows_used"] == 4 and result["grand_total"] == 3
+
+    def test_customer_id_is_never_summed(self):
+        result = call(pd.DataFrame({"CustomerID": [1, 2, 3]}), operation="sum", value_column="CustomerID")
+        assert "identifier" in result["error"] and "sum" not in result
+        assert call(pd.DataFrame({"valid": [1, 2]}), operation="sum", value_column="valid")["grand_total"] == 3
+
+    def test_mean_monetary_returns_average_not_sum(self):
+        result = call(pd.DataFrame({"Monetary": [10.0, 20.0, 30.0]}), operation="mean", value_column="Monetary")
+        assert result["grand_total"] == result["aggregate_value"] == 20.0
+        assert "sum" not in result["groups"][0]
 
 
 class TestInsideTheCopilotLoop:
@@ -258,6 +287,17 @@ class TestInsideTheCopilotLoop:
         assert payload["groups"][0] == {"group": {"region": "South"}, "sum": 285.5, "row_count": 3}
         assert any(t["function"]["name"] == TOOL for t in calls[0]["tools"])
 
+    def test_customer_count_answers_are_deterministic_and_grounded(self, monkeypatch):
+        df = pd.DataFrame({"CustomerID": range(1, 5863), "Segment": ["A", "B"] * 2931,
+                           "Monetary": np.arange(5862, dtype=float)})
+        draft = {"message": {"role": "assistant", "content": "Done gathering."}}
+        total, _ = self.run(monkeypatch, df, [self.tool_call(operation="count"), draft], "Total number of customers")
+        assert total["grounded"] and total["unverified_figures"] == [] and "5,862" in total["reply"]
+        grouped, _ = self.run(monkeypatch, df, [self.tool_call(operation="count", group_by=["Segment"]), draft],
+                              "How many customers are in each segment?")
+        assert grouped["grounded"] and grouped["unverified_figures"] == []
+        assert "2,931" in grouped["reply"] and "Segment" in grouped["reply"]
+
     def test_an_invented_figure_is_still_flagged_when_the_model_writes_the_answer(self, monkeypatch):
         """A turn that also used another tool is not rendered deterministically; the model's own figures stay strictly checked."""
         df = sales_df()
@@ -294,3 +334,46 @@ class TestResultSizeHandling:
     def test_a_normal_result_is_returned_unchanged(self):
         result = call(sales_df(), value_column="revenue", group_by=["region"])
         assert ce._compact_result(TOOL, result) == result
+
+
+class TestUngroupedSum:
+    """group_by is optional: absent/empty means one total of the numeric column over all valid rows."""
+    def test_total_matches_the_grouped_grand_total_for_none_missing_and_empty_group_by(self):
+        df = sales_df()
+        grouped = call(df, value_column="revenue", group_by=["region"])["grand_total"]
+        want = 1564.5                                    # every finite revenue; grouped (565.5 + the 999.0 row with no region) drops that row
+        assert grouped + 999.0 == want
+        for kwargs in (dict(), dict(group_by=None), dict(group_by=[]), dict(group_by="")):
+            out = call(df, value_column="revenue", **kwargs)
+            assert "error" not in out and out["group_by"] == [] and out["operation"] == "sum"
+            assert out["grand_total"] == want == out["groups"][0]["sum"]
+            assert out["groups"] == [{"group": {}, "sum": want, "row_count": out["rows_used"]}]
+            assert out["total_groups"] == 1 and out["groups_shown"] == 1 and out["truncated"] is False
+            assert out["rows_total"] == len(df) and out["rows_used"] == 10 and out["rows_excluded"] == 2   # NaN and inf excluded
+
+    def test_null_and_infinite_values_are_excluded_and_counted(self):
+        df = pd.DataFrame({"v": [1.5, None, 2.5, float("inf"), 4.0]})
+        out = call(df, value_column="v")
+        assert out["grand_total"] == 8.0 and out["rows_used"] == 3 and out["rows_excluded"] == 2 and out["rows_total"] == 5
+
+    def test_both_infinities_and_nullable_integer_missing_values_are_excluded(self):
+        floats = call(pd.DataFrame({"v": [10.0, np.nan, 5.5, np.inf, -np.inf, 4.5]}), value_column="v", group_by=[])
+        assert (floats["grand_total"], floats["rows_used"], floats["rows_excluded"]) == (20.0, 3, 3)
+        ints = call(pd.DataFrame({"v": pd.array([1, None, 3], dtype="Int64")}), value_column="v")
+        assert (ints["grand_total"], ints["rows_used"], ints["rows_excluded"]) == (4.0, 2, 1)
+
+    def test_a_column_with_no_valid_values_is_an_error_not_a_zero(self):
+        out = call(pd.DataFrame({"v": [None, None]}, dtype="float64"), value_column="v")
+        assert "no valid numeric values" in out["error"]
+
+    @pytest.mark.parametrize("kwargs,message", [
+        (dict(value_column="nope"), "No column named 'nope'"),
+        (dict(value_column="note"), "not a numeric column"),
+        (dict(value_column="region"), "not a numeric column"),
+        (dict(value_column="returned"), "not a numeric column"),
+        (dict(), "value_column must be"),
+        (dict(value_column="revenue", group_by=5), "non-empty list"),
+        (dict(value_column="revenue", group_by=["nope"]), "No column named 'nope'"),
+    ])
+    def test_invalid_input_is_still_rejected_without_group_by(self, kwargs, message):
+        assert message in call(sales_df(), **kwargs)["error"]
