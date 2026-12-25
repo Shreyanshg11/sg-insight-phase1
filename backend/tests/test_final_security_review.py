@@ -17,7 +17,7 @@ from app.core.session_store import store
 from app.main import app
 
 PASSWORD = "Correct-horse-battery-42!"
-SECRET = "test-signing-key-with-at-least-32-bytes"
+SECRET = "test-only-secret-00000000000000000000000000000000"
 BACKEND = Path(__file__).resolve().parents[1]
 # Bootstrap is intentionally reachable without a session only while the
 # one-time setup secret is configured; its route-level tests verify that gate.
@@ -175,12 +175,12 @@ def test_shipped_deployment_files_do_not_enable_cleanup():
 
 
 # ------------------------------------------------------------------ production startup guards (real subprocesses)
-def _boot(**env):
+def _boot(_code=None, **env):
     base = {k: v for k, v in os.environ.items() if not k.startswith(("SG_INSIGHT", "CORS", "ENVIRONMENT", "RENDER"))}
     base.update({"SG_INSIGHT_DATA_DIR": "/tmp/sg-final-review", "ENVIRONMENT": "production", "CORS_ORIGINS": "https://app.example.com"})
     base.update(env)
-    code = ("import app.main as m; print(sorted(getattr(r, 'path', '') for r in m.app.routes if getattr(r, 'path', '') in "
-            "('/docs', '/redoc', '/openapi.json')))")
+    code = _code or ("import app.main as m; print(sorted(getattr(r, 'path', '') for r in m.app.routes if getattr(r, 'path', '') in "
+                     "('/docs', '/redoc', '/openapi.json')))")
     return subprocess.run([sys.executable, "-c", code], cwd=BACKEND, env=base, capture_output=True, text=True, timeout=90)
 
 
@@ -191,6 +191,17 @@ def test_production_requires_authentication_configuration():
 def test_production_rejects_a_short_signing_secret():
     r = _boot(SG_INSIGHT_AUTH_PASSWORD_HASH=hash_password(PASSWORD), SG_INSIGHT_SESSION_SECRET="too-short")
     assert r.returncode != 0 and "at least 32 bytes" in r.stderr
+
+
+def test_misconfigured_production_is_rejected_before_the_analytics_stack_is_imported():
+    """Startup validation must not depend on importing pandas/scikit-learn/scipy/matplotlib (via the routers): a rejected
+    production start fails immediately instead of after the full import, which is slow on a cold Windows machine."""
+    code = ("import sys\n"
+            "try:\n    import app.main\nexcept RuntimeError as exc:\n    print('REJECTED:', exc)\n"
+            "print('ANALYTICS_STACK_LOADED:', any(m in sys.modules for m in ('sklearn', 'scipy', 'matplotlib')))")
+    r = _boot(_code=code, SG_INSIGHT_AUTH_PASSWORD_HASH=hash_password(PASSWORD), SG_INSIGHT_SESSION_SECRET="too-short")
+    assert "REJECTED: SG_INSIGHT_SESSION_SECRET must contain at least 32 bytes" in r.stdout, r.stderr
+    assert "ANALYTICS_STACK_LOADED: False" in r.stdout
 
 
 @pytest.mark.parametrize("origins,message", [("*", "exact"), ("https://app.example.com/", "trailing"), ("http://app.example.com", "HTTPS")])

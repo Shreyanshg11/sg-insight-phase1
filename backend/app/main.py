@@ -13,7 +13,6 @@ from app.core.auth import auth_enabled, COOKIE_NAME, router as auth_router, _sec
 from app.core.auth import authenticated_user_id
 from app.core.request_identity import LOCAL_OWNER_ID, set_current_owner_id, reset_current_owner_id
 from app.core.session_store import DatasetResourceLimitError
-from app.routers import upload, profiling, cleaning, health, versioning, feature_engineering, eda, analysis, visualization, report, copilot, filtering, samples, ollama, recommendations, ml, lifecycle
 
 logging.basicConfig(level=os.environ.get("LOG_LEVEL", "INFO").upper(),
                     format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -205,6 +204,14 @@ if _production:
         raise RuntimeError("Production startup requires a session secret and an active account or one-time bootstrap token.")
     if persistence.account_store_configured() and os.getenv("SG_INSIGHT_AUTH_PASSWORD_HASH"):
         raise RuntimeError("Remove SG_INSIGHT_AUTH_PASSWORD_HASH after provisioning individual production accounts.")
+    if auth_enabled():
+        _secret()  # fail fast on a short signing key, before the heavy router imports below
+
+# Routers (and the pandas / scikit-learn / scipy stack behind them) are imported only AFTER every production startup guard
+# above has passed, so a misconfigured production start is rejected immediately instead of after a multi-second (on a
+# cold Windows machine, much longer) import of the whole analytics stack.
+from app.routers import feedback
+from app.routers import upload, profiling, cleaning, health, versioning, feature_engineering, eda, analysis, visualization, report, copilot, filtering, samples, ollama, recommendations, ml, lifecycle
 
 
 
@@ -267,6 +274,7 @@ app.include_router(recommendations.router)
 app.include_router(ml.router)
 app.include_router(lifecycle.router)
 app.include_router(auth_router)
+app.include_router(feedback.router)
 
 
 _public_demo = _truthy("SG_INSIGHT_PUBLIC_DEMO")

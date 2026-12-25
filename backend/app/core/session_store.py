@@ -16,9 +16,11 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Dict, List, Optional
 import re
+import hashlib
 import pandas as pd
 import uuid
 import os
+from dataclasses import asdict
 
 
 MAX_SESSION_VERSIONS = 100
@@ -42,6 +44,18 @@ EVICT_MIN_IDLE_SECONDS = _env_float("SG_INSIGHT_EVICT_MIN_IDLE_MINUTES", 15) * 6
 
 def _frame_bytes(df: pd.DataFrame) -> int:
     return int(df.memory_usage(index=True, deep=True).sum())
+
+
+def frame_fingerprint(df: pd.DataFrame) -> str:
+    """Stable content identity of a dataset version (columns, dtypes, every cell). Two different versions that happen
+    to share a version NUMBER (e.g. after undo + a different cleaning step) never share a fingerprint."""
+    digest = hashlib.sha256()
+    digest.update(repr([(str(c), str(t)) for c, t in zip(df.columns, df.dtypes)]).encode("utf-8"))
+    digest.update(str(len(df)).encode("ascii"))
+    if len(df.columns):
+        hashed = pd.util.hash_pandas_object(df, index=False).to_numpy()
+        digest.update(hashed.tobytes())
+    return digest.hexdigest()[:32]
 
 
 class DatasetCapacityError(ValueError):
@@ -99,9 +113,15 @@ class DatasetSession:
     log: List[ActionLogEntry] = field(default_factory=list)
     pinned_charts: List[dict] = field(default_factory=list)  # Dashboard Builder (#17) chart specs
     owner_id: str = "local"
+    # Versions that left the active history through undo/restore, newest-removed LAST (so .pop() is the next redo).
+    # Each entry: {"file", "rows", "columns", "log": <ActionLogEntry fields>}. Frames live on disk, not in RAM.
+    redo_stack: List[dict] = field(default_factory=list)
+    # Redo chains that a new action branched away from. Kept (never deleted) so they stay recoverable:
+    # {"id", "archived_at", "base_version", "base_fingerprint", "entries": [...same shape, redo order...]}
+    archived_branches: List[dict] = field(default_factory=list)
 
-    def _persist(self, write_current_version: bool = False):
-        persistence.save_session(self, write_current_version=write_current_version)
+    def _persist(self, write_current_version: bool = False, retire_numbers=()):
+        persistence.save_session(self, write_current_version=write_current_version, retire_numbers=retire_numbers)
 
     @property
     def current(self) -> pd.DataFrame:
@@ -130,6 +150,8 @@ class DatasetSession:
                 raise DatasetResourceLimitError(f"Dataset version history exceeds the {limit_mb}MB memory limit. Export or undo older work before continuing.")
             if owner is not None:
                 owner._reserve_for_growth(self, new_bytes)   # server-wide budget, checked BEFORE anything is committed
+            old_redo, old_archived = self.redo_stack, self.archived_branches
+            self._archive_redo_stack()                       # a new action must not silently destroy the redo chain
             self.versions.append(df)
             self.log.append(log_entry)
             try:
@@ -137,37 +159,149 @@ class DatasetSession:
             except Exception:
                 self.versions.pop()
                 self.log.pop()
+                self.redo_stack, self.archived_branches = old_redo, old_archived
                 raise
 
+    # -- history navigation ---------------------------------------------------------------------------------------
+    def current_fingerprint(self) -> str:
+        """Content identity of the current version (cached per DataFrame object)."""
+        frame = self.current
+        cached = getattr(self, "_fp_cache", None)
+        if cached is None or cached[0] is not frame:
+            cached = (frame, frame_fingerprint(frame))
+            self._fp_cache = cached
+        return cached[1]
+
+    def _stash(self, frames_and_logs) -> List[dict]:
+        """Write versions that are leaving the active history to disk; returns redo-stack entries (same order)."""
+        written: List[dict] = []
+        try:
+            for frame, log_entry in frames_and_logs:
+                name = persistence.write_aside_frame(self.dataset_id, frame, "redo")
+                written.append({"file": name, "rows": int(len(frame)), "columns": int(len(frame.columns)),
+                                "log": asdict(log_entry) if log_entry is not None else None})
+        except Exception:
+            self._discard_snapshots(written)       # nothing references these yet; they are our own fresh files
+            raise
+        return written
+
+    def _discard_snapshots(self, entries) -> None:
+        for entry in entries:
+            try:
+                persistence._aside_path(self.dataset_id, entry["file"]).unlink(missing_ok=True)
+            except (OSError, ValueError):
+                pass
+
+    def _archive_redo_stack(self) -> None:
+        """A new action branches away from the redo chain: keep the chain as a recoverable archived branch."""
+        if not self.redo_stack:
+            return
+        self.archived_branches.append({
+            "id": uuid.uuid4().hex, "archived_at": datetime.now(timezone.utc).isoformat(),
+            "base_version": self.version_number, "base_fingerprint": self.current_fingerprint(),
+            "entries": list(self.redo_stack),
+        })
+        self.redo_stack = []
+
+    @property
+    def can_redo(self) -> bool:
+        return bool(self.redo_stack)
+
     def undo(self) -> bool:
+        """Steps back one version. The removed version is kept on the redo stack, never destroyed."""
         if len(self.versions) <= 1:
             return False
-        removed_version = self.versions.pop()
-        removed_log = self.log.pop() if self.log else None
+        removed_version = self.versions[-1]
+        removed_log = self.log[-1] if self.log else None
+        entries = self._stash([(removed_version, removed_log)])
+        old_redo = self.redo_stack
+        self.versions.pop()
+        if self.log:
+            self.log.pop()
+        self.redo_stack = old_redo + entries
         try:
-            self._persist()
+            self._persist(retire_numbers=(len(self.versions) + 1,))
         except Exception:
             self.versions.append(removed_version)
             if removed_log is not None:
                 self.log.append(removed_log)
+            self.redo_stack = old_redo
+            self._discard_snapshots(entries)
             raise
         return True
 
+    def redo(self) -> bool:
+        """Re-applies the most recently undone/restored-over version."""
+        if not self.redo_stack:
+            return False
+        owner = getattr(self, "_owner", None)
+        with (owner._capacity_lock if owner is not None else contextlib.nullcontext()):
+            entry = self.redo_stack[-1]
+            if self.version_number >= MAX_SESSION_VERSIONS:
+                raise DatasetResourceLimitError(f"A dataset can retain at most {MAX_SESSION_VERSIONS} versions.")
+            frame = persistence.read_aside_frame(self.dataset_id, entry["file"])
+            new_bytes = _frame_bytes(frame)
+            if self.memory_bytes() + new_bytes > MAX_SESSION_MEMORY_BYTES:
+                limit_mb = MAX_SESSION_MEMORY_BYTES // (1024 * 1024)
+                raise DatasetResourceLimitError(f"Dataset version history exceeds the {limit_mb}MB memory limit.")
+            if owner is not None:
+                owner._reserve_for_growth(self, new_bytes)
+            log_entry = ActionLogEntry(**entry["log"]) if entry.get("log") else ActionLogEntry(
+                step="unknown", action="redo", column=None, reason="Restored from redo history.", confidence=None)
+            self.redo_stack = self.redo_stack[:-1]
+            self.versions.append(frame)
+            self.log.append(log_entry)
+            try:
+                self._persist(write_current_version=True)
+            except Exception:
+                self.versions.pop()
+                self.log.pop()
+                self.redo_stack = self.redo_stack + [entry]
+                raise
+            # The snapshot's content now lives in v<N>.pkl; the redo file is kept anyway (storage is cheap, loss is not).
+            return True
+
     def restore_to(self, version_number: int) -> bool:
-        """Jumps directly to an earlier version (#10 Dataset Versioning).
-        Still linear, not branching: restoring to V2 while at V5 discards
-        V3-V5 permanently, same as repeated undo would, just in one step.
-        Full branching version trees are explicitly out of scope for this
-        phase per the brief."""
+        """Jumps directly to an earlier version (#10). Versions after it are NOT lost: they move onto the redo stack
+        (V2..Vn in order), so Redo walks forward again, and a later new action archives them as a recoverable branch."""
         if version_number < 1 or version_number > self.version_number:
             return False
-        old_versions, old_log = self.versions, self.log
+        if version_number == self.version_number:
+            return True
+        removed = list(zip(self.versions[version_number:], self.log[version_number - 1:]))
+        entries = self._stash(reversed(removed))            # newest first -> the version right after the target ends up on top
+        old_versions, old_log, old_redo = self.versions, self.log, self.redo_stack
+        retired = range(version_number + 1, len(old_versions) + 1)
         self.versions = self.versions[:version_number]
         self.log = self.log[:version_number - 1]
+        self.redo_stack = old_redo + entries
+        try:
+            self._persist(retire_numbers=tuple(retired))
+        except Exception:
+            self.versions, self.log, self.redo_stack = old_versions, old_log, old_redo
+            self._discard_snapshots(entries)
+            raise
+        return True
+
+    def recover_branch(self, branch_id: str) -> bool:
+        """Makes an archived branch the redo chain again (only valid at the version it branched from)."""
+        branch = next((b for b in self.archived_branches if b.get("id") == branch_id), None)
+        if branch is None:
+            return False
+        if self.version_number != branch.get("base_version") or self.current_fingerprint() != branch.get("base_fingerprint"):
+            raise ValueError(f"This branch continues from V{branch.get('base_version')}. Restore that version first, then recover the branch.")
+        old_redo, old_archived = self.redo_stack, self.archived_branches
+        remaining = [b for b in old_archived if b is not branch]
+        if old_redo:
+            remaining.append({"id": uuid.uuid4().hex, "archived_at": datetime.now(timezone.utc).isoformat(),
+                              "base_version": self.version_number, "base_fingerprint": self.current_fingerprint(),
+                              "entries": list(old_redo)})
+        self.archived_branches = remaining
+        self.redo_stack = list(branch["entries"])
         try:
             self._persist()
         except Exception:
-            self.versions, self.log = old_versions, old_log
+            self.redo_stack, self.archived_branches = old_redo, old_archived
             raise
         return True
 
@@ -368,6 +502,8 @@ class SessionStore:
             log=[ActionLogEntry(**entry) for entry in loaded["log"]],
             pinned_charts=loaded["pinned_charts"],
             owner_id=loaded["owner_id"],
+            redo_stack=loaded.get("redo", []),
+            archived_branches=loaded.get("archived", []),
         )
         if MAX_TOTAL_MEMORY_BYTES > 0:
             needed = session.memory_bytes()                            # every retained version, measured BEFORE it is registered

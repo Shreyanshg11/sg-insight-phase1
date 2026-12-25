@@ -1,0 +1,56 @@
+SG-Insight lineage, computed by file content (line endings ignored).
+Base: sg-insight-fixed-v6.zip. Second input: SG-Insight-V6-Fixed-Source.zip.
+Files identical to the base: 250
+Base files missing here: none
+
+== Modified from sg-insight-fixed-v6 (the base) (25)
+SG_INSIGHT_CONSOLIDATED_RELEASE_REPORT.md
+VERIFY_WINDOWS.ps1
+backend/app/core/auth.py
+backend/app/core/persistence.py
+backend/app/core/user_admin.py
+backend/app/engines/ai_engine.py  [includes hand-ported V6-Fixed-Source changes]
+backend/app/engines/copilot_engine.py
+backend/app/engines/visualization_engine.py
+backend/app/engines/warnings_engine.py
+backend/app/main.py
+backend/app/routers/copilot.py  [includes hand-ported V6-Fixed-Source changes]
+backend/app/routers/lifecycle.py
+backend/app/routers/upload.py
+backend/tests/conftest.py
+backend/tests/test_auth.py
+backend/tests/test_copilot_engine.py
+backend/tests/test_copilot_grouped_grounding.py
+backend/tests/test_llm_provider.py
+backend/tests/test_v6_docker_regressions.py  [taken from V6-Fixed-Source, then edited]
+docker-compose.yml
+frontend/src/App.jsx
+frontend/src/api/client.js
+frontend/src/components/eda/EDADatasetIntelligence.jsx  [includes hand-ported V6-Fixed-Source changes]
+frontend/src/components/ml/MLWorkspace.jsx
+frontend/src/pages/UploadPage.jsx
+
+== Copied unchanged from V6-Fixed-Source (port) (8)
+backend/app/engines/business_insight_engine.py
+backend/app/engines/eda_engine.py
+backend/app/engines/feature_engineering_engine.py
+backend/app/engines/ml_engine.py
+backend/app/engines/report_engine.py
+backend/app/routers/analysis.py
+deploy/native-windows/Caddyfile.example
+deploy/native-windows/Start-SGInsight.ps1
+
+== New in this work (13)
+V6_STABILIZATION_NOTES.md
+backend/app/core/audit.py
+backend/app/core/owner_migration.py
+backend/app/core/tool_args.py
+backend/app/routers/feedback.py
+backend/tests/test_account_controls.py
+backend/tests/test_copilot_recovery.py
+backend/tests/test_duplicate_upload.py
+backend/tests/test_feedback.py
+backend/tests/test_owner_migration.py
+backend/tests/test_tenant_isolation_http.py
+backend/tests/test_two_user_isolation.py
+frontend/src/components/FeedbackWidget.jsx

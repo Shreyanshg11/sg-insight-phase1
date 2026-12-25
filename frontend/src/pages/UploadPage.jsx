@@ -5,7 +5,10 @@ import {
   loadSample,
   exampleReportUrl,
   getAiProviderStatus,
+  listDatasetSessions,
+  getDatasetInfo,
 } from "../api/client";
+import { sameNameSessions, describeSession } from "../lib/activeDataset";
 import ErrorState from "../components/ui/ErrorState";
 import { describeAiStatus, TONE_DOT_CLASS } from "../lib/aiStatus";
 
@@ -18,6 +21,22 @@ export default function UploadPage({ onUploaded }) {
   const [sampleLoadingId, setSampleLoadingId] = useState(null);
   const [aiStatus, setAiStatus] = useState({ loading: true });
   const inputRef = useRef(null);
+  const [sessions, setSessions] = useState([]);
+  const [duplicate, setDuplicate] = useState(null);       // { file, datasetId }: identical content already uploaded
+  const [pendingFile, setPendingFile] = useState(null);   // a file whose name matches an existing session, awaiting a choice
+
+  useEffect(() => {
+    listDatasetSessions().then((r) => setSessions(r.sessions || [])).catch(() => {});
+  }, []);
+
+  const openExisting = async (datasetId) => {
+    setError(null);
+    try {
+      onUploaded(await getDatasetInfo(datasetId));
+    } catch (e) {
+      setError(e.message);
+    }
+  };
 
   useEffect(() => {
     listSamples()
@@ -53,15 +72,22 @@ export default function UploadPage({ onUploaded }) {
     };
   }, []);
 
-  const handleFile = async (file) => {
+  const handleFile = async (file, { allowDuplicate = false } = {}) => {
     if (!file) return;
+    if (!allowDuplicate && sameNameSessions(sessions, file.name).length > 0) {
+      setPendingFile(file);          // never silently create a second session with an identical filename
+      return;
+    }
+    setPendingFile(null);
+    setDuplicate(null);
     setLoading(true);
     setError(null);
     try {
-      const result = await uploadDataset(file, goal.trim() || null);
+      const result = await uploadDataset(file, goal.trim() || null, { allowDuplicate });
       onUploaded(result);
     } catch (e) {
-      setError(e.message);
+      if (e.duplicateDatasetId) setDuplicate({ file, datasetId: e.duplicateDatasetId });
+      else setError(e.message);
     } finally {
       setLoading(false);
     }
@@ -115,6 +141,46 @@ export default function UploadPage({ onUploaded }) {
           Cloudflare AI is an external service. Copilot requests include your question and verified aggregate results;
           raw sample values and outlier rows are removed. Review AI privacy settings before using sensitive data.
         </p>
+      )}
+
+      {sessions.length > 0 && (
+        <section aria-label="Your datasets" className="mt-6 rounded border border-graphite-border bg-graphite-900 p-3">
+          <p className="font-mono text-xs uppercase tracking-wider text-ink-500">Your datasets ({sessions.length})</p>
+          <ul className="mt-2 space-y-1">
+            {sessions.map((s) => (
+              <li key={s.dataset_id} className="flex items-center justify-between gap-2">
+                <span className="min-w-0 truncate text-xs text-ink-300" title={s.dataset_id}>{describeSession(s)}</span>
+                <button onClick={() => openExisting(s.dataset_id)}
+                  className="shrink-0 rounded border border-graphite-border px-2 py-1 font-mono text-[11px] text-ink-300 hover:bg-graphite-700">
+                  Open
+                </button>
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
+      {duplicate && (
+        <div role="alert" className="mt-4 rounded border border-signal-amber/40 p-3 text-xs text-ink-300">
+          <p>This exact file is already in your workspace.</p>
+          <div className="mt-2 flex flex-wrap gap-3">
+            <button onClick={() => openExisting(duplicate.datasetId)} className="text-signal-amber">Reopen workspace</button>
+            <button onClick={() => handleFile(duplicate.file, { allowDuplicate: true })}>Create separate copy</button>
+            <button onClick={() => setDuplicate(null)} className="text-ink-500">Cancel</button>
+          </div>
+        </div>
+      )}
+
+      {pendingFile && (
+        <div role="alert" className="mt-4 rounded border border-signal-amber/40 bg-signal-amber/5 p-3 text-xs text-ink-300">
+          <p>You already have {sameNameSessions(sessions, pendingFile.name).length} dataset(s) named “{pendingFile.name}”. Open an existing one to keep its history and dashboard, or upload this file as a separate new session.</p>
+          <div className="mt-2 flex flex-wrap gap-2">
+            <button onClick={() => openExisting(sameNameSessions(sessions, pendingFile.name)[0].dataset_id)}
+              className="rounded border border-signal-amber/50 px-2 py-1 font-mono text-[11px] text-signal-amber">Open most recent</button>
+            <button onClick={() => handleFile(pendingFile, { allowDuplicate: true })}
+              className="rounded border border-graphite-border px-2 py-1 font-mono text-[11px] text-ink-300">Upload as new session</button>
+            <button onClick={() => setPendingFile(null)} className="font-mono text-[11px] text-ink-500">Cancel</button>
+          </div>
+        </div>
       )}
 
       <label className="mt-8 block text-xs font-medium uppercase tracking-wider text-ink-500">

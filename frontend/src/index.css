@@ -67,3 +67,20 @@ body {
     transition-duration: 0.001ms !important;
   }
 }
+
+/* Copilot Markdown replies. Colours come from the theme variables, so light and dark both work. */
+.md-body { min-width: 0; overflow-wrap: anywhere; line-height: 1.55; }
+.md-body > * + * { margin-top: 0.5rem; }
+.md-body p { white-space: pre-wrap; }
+.md-body h2, .md-body h3, .md-body h4, .md-body h5, .md-body h6 { font-weight: 600; color: rgb(var(--c-ink-100)); }
+.md-body h2, .md-body h3 { font-size: 0.875rem; }
+.md-body strong { font-weight: 600; color: rgb(var(--c-ink-100)); }
+.md-body ul { list-style: disc; padding-left: 1.25rem; }
+.md-body ol { list-style: decimal; padding-left: 1.25rem; }
+.md-body code { font-family: "JetBrains Mono", ui-monospace, monospace; background: rgb(var(--c-graphite-700)); border-radius: 3px; padding: 0 0.25rem; }
+.md-body pre { overflow-x: auto; background: rgb(var(--c-graphite-700)); border-radius: 4px; padding: 0.5rem; }
+.md-body pre code { background: none; padding: 0; overflow-wrap: normal; }
+.md-table { max-width: 100%; overflow-x: auto; }
+.md-table table { width: 100%; border-collapse: collapse; }
+.md-table th, .md-table td { border: 1px solid rgb(var(--c-graphite-border)); padding: 0.3rem 0.5rem; white-space: nowrap; overflow-wrap: normal; vertical-align: top; }
+.md-table th { background: rgb(var(--c-graphite-700)); color: rgb(var(--c-ink-100)); font-weight: 600; }

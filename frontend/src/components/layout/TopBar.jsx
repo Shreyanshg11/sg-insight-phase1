@@ -35,7 +35,7 @@ function IconButton({ onClick, label, children }) {
 }
 
 export default function TopBar({
-  dataset, currentVersion, qualityScore, warningCount, goal, onUndo, canUndo,
+  dataset, currentVersion, qualityScore, warningCount, goal, onUndo, canUndo, onRedo, canRedo, onSwitchDataset, actionError,
   onToggleNav, onToggleAside,
 }) {
   const { enabled, signOut } = useOperatorAuth();
@@ -72,12 +72,22 @@ export default function TopBar({
         >
           Undo
         </button>
+        <button
+          onClick={onRedo}
+          disabled={!canRedo}
+          className="rounded border border-graphite-border px-3 py-1 font-mono text-xs text-ink-300 hover:bg-graphite-700 disabled:opacity-40 focus-visible:outline-none"
+        >
+          Redo
+        </button>
+        {onSwitchDataset && <button onClick={onSwitchDataset}
+          className="rounded border border-graphite-border px-3 py-1 font-mono text-xs text-ink-300 hover:bg-graphite-700 focus-visible:outline-none">Datasets</button>}
         {enabled && <button onClick={handleSignOut} aria-describedby={authError ? "signout-error" : undefined}
           className="rounded border border-graphite-border px-3 py-1 font-mono text-xs text-ink-300 hover:bg-graphite-700 focus-visible:outline-none">Sign out</button>}
         <IconButton onClick={onToggleAside} label="Toggle session context panel">
           <span aria-hidden="true" className="font-mono text-sm">i</span>
         </IconButton>
       </div>
+      {actionError && <span role="alert" className="w-full text-right text-xs text-red-300">{actionError}</span>}
       {authError && <span id="signout-error" role="alert" className="w-full text-right text-xs text-red-300">{authError}</span>}
     </div>
   );

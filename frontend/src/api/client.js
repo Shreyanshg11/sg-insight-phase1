@@ -35,15 +35,18 @@ async function handle(res) {
       const body = await res.json();
       detail = body.detail || detail;
     } catch (_) {}
-    throw new Error(detail);
+    const error = new Error(detail?.message || detail);
+    if (detail?.code === "duplicate_dataset") error.duplicateDatasetId = detail.dataset_id;
+    throw error;
   }
   return res.json();
 }
 
-export async function uploadDataset(file, investigationGoal) {
+export async function uploadDataset(file, investigationGoal, { allowDuplicate = false } = {}) {
   const form = new FormData();
   form.append("file", file);
   if (investigationGoal) form.append("investigation_goal", investigationGoal);
+  form.append("allow_duplicate", allowDuplicate ? "true" : "false");
   const res = await apiFetch(`${BASE_URL}/api/dataset/upload`, { method: "POST", body: form });
   return handle(res);
 }
@@ -83,6 +86,26 @@ export async function applyAction(payload) {
 
 export async function undoAction(datasetId) {
   const res = await apiFetch(`${BASE_URL}/api/dataset/${datasetId}/undo`, { method: "POST" });
+  return handle(res);
+}
+
+export async function redoAction(datasetId) {
+  const res = await apiFetch(`${BASE_URL}/api/dataset/${datasetId}/redo`, { method: "POST" });
+  return handle(res);
+}
+
+export async function listDatasetSessions() {
+  const res = await apiFetch(`${BASE_URL}/api/dataset/sessions`);
+  return handle(res);
+}
+
+export async function getDatasetInfo(datasetId) {
+  const res = await apiFetch(`${BASE_URL}/api/dataset/${datasetId}/info`);
+  return handle(res);
+}
+
+export async function recoverBranch(datasetId, branchId) {
+  const res = await apiFetch(`${BASE_URL}/api/dataset/${datasetId}/versions/branches/${encodeURIComponent(branchId)}/recover`, { method: "POST" });
   return handle(res);
 }
 
@@ -448,3 +471,16 @@ export async function chartPreview(payload) {
   });
   return handle(res);
 }
+
+export async function submitFeedback(fields, screenshot) {
+  const form = new FormData();
+  Object.entries(fields).forEach(([k, v]) => form.append(k, v));
+  if (screenshot) form.append("screenshot", screenshot);
+  return handle(await apiFetch(`${BASE_URL}/api/feedback`, { method: "POST", body: form }));
+}
+export const listFeedback = async (query = {}) =>
+  handle(await apiFetch(`${BASE_URL}/api/feedback/admin?${new URLSearchParams(query)}`));
+export const updateFeedback = async (id, body) =>
+  handle(await apiFetch(`${BASE_URL}/api/feedback/admin/${id}`, {
+    method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }));
+export const feedbackScreenshotUrl = (id) => `${BASE_URL}/api/feedback/admin/${id}/screenshot`;

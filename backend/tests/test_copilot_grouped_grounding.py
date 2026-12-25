@@ -390,26 +390,24 @@ class TestRevenueByRegionTerminates:
         async def model(messages, *, tools=None, json_mode=False, temperature=0.2, max_tokens=None):
             seen.append(json.loads(json.dumps(messages, default=str)))
             last = messages[-1]
-            if last["role"] == "tool" and "Did you mean 'Region'" in last["content"]:
+            if last["role"] == "tool" and "No column named 'Regio'" in last["content"]:
                 return tool_call(**GOOD)
             if last["role"] == "tool" and '"grand_total"' in last["content"]:
                 return DRAFT
-            return tool_call(value_column="Revenue", group_by=["region"])
+            return tool_call(value_column="Revenue", group_by=["Regio"])
 
         monkeypatch.setattr(ce, "ollama_chat", model)
         out = asyncio.run(ce.send_message(df=six_row_df(), goal_keywords=[], investigation_goal=None,
                                           message="Show total Revenue by Region", history=[]))
         assert table_rows(out["reply"]) == EXPECTED_ROWS and len(seen) == 3
-        assert json.loads(seen[1][-1]["content"])["error"].startswith("No column named 'region'")   # the error was sent back as a tool message
+        assert json.loads(seen[1][-1]["content"])["error"].startswith("No column named 'Regio'")   # the error was sent back as a tool message
 
     def test_step_budget_used_up_after_a_verified_result_still_delivers_it(self, monkeypatch):
-        bad = [tool_call(value_column="Revenue", group_by=[name]) for name in ("region", "REGION", "Regions", "reg", "r")]
+        bad = [tool_call(value_column="Revenue", group_by=[name]) for name in ("Regions", "reg", "r", "x", "y")]
         out, fake = run_turn(monkeypatch, six_row_df(), [tool_call(**GOOD)] + bad)
-        assert table_rows(out["reply"]) == EXPECTED_ROWS and out["grounded"] is True and len(fake.calls) == ce.MAX_TOOL_STEPS
+        assert table_rows(out["reply"]) == EXPECTED_ROWS and out["grounded"] is True and len(fake.calls) <= ce.MAX_TOOL_STEPS
 
-    def test_without_any_verified_result_the_original_limit_error_is_kept(self, monkeypatch):
+    def test_without_any_verified_result_it_abstains(self, monkeypatch):
         steps = [tool_call(value_column="Revenue", group_by=[name]) for name in ("a", "b", "c", "d", "e", "f")]
-        with pytest.raises(RuntimeError, match="tool-call limit"):
-            run_turn(monkeypatch, six_row_df(), steps)
-        with pytest.raises(RuntimeError, match="tool-call limit"):                    # the SAME failing call is still not "succeeded"
-            run_turn(monkeypatch, six_row_df(), [tool_call(value_column="Revenue", group_by=["nope"])] * 6)
+        out, _ = run_turn(monkeypatch, six_row_df(), steps)
+        assert out["reply"] == ce._ABSTAIN

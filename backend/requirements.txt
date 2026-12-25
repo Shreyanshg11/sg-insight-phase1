@@ -1,6 +1,9 @@
 # Lower bounds set to the earliest release in each line with an official
 # Python 3.13 wheel on PyPI (numpy 2.1.0+, pandas 2.2.3+, scipy 1.14.1+,
-# scikit-learn 1.6.0+, pydantic 2.9.0+). All still work fine on 3.10-3.12.
+# scikit-learn 1.6.0+, pydantic 2.9.0+).
+# SUPPORTED PYTHON: 3.12 (verified target; CI and Docker use it). 3.13+ is allowed by package metadata but untested.
+# Python 3.10/3.11 are NOT supported with backend/constraints.txt: the pinned numpy 2.5.x and scipy 1.18.x declare
+# Requires-Python >=3.12. Always install with:  pip install -r requirements.txt -c constraints.txt
 fastapi>=0.115.0
 uvicorn[standard]>=0.30.6
 pandas>=2.2.3

@@ -55,16 +55,25 @@ async def copilot_message(request: Request, req: CopilotMessageRequest):
             df=df0, goal_keywords=session.goal_keywords,
             investigation_goal=session.investigation_goal,
             message=req.message, history=[h.model_dump() for h in req.history],
+            filename=session.filename, version=session.version_number,
         )
     except RuntimeError as e:
         raise HTTPException(status_code=503, detail=str(e))
+
+    # Never return findings computed on a version that is no longer active.
+    stale = proposal_store.state_token(session) != token0
+    if stale:
+        result = {**result, "reply": "The dataset changed while Copilot was answering. Ask again for current results.",
+                  "proposed_action": None, "has_more_suggestions": False, "grounded": False, "unverified_figures": []}
 
     # The model's proposed_action is only a hint. Rebuild everything executable from a
     # genuine backend recommendation, or drop it.
     ai_action = result.get("proposed_action")
     candidates = trusted_candidates(df0, session.goal_keywords)
     proposed, note, proposed_key = None, None, None
-    if ai_action is not None:
+    if stale:
+        note = "The dataset changed while Copilot was answering, so no action was proposed. Ask again."
+    elif ai_action is not None:
         if proposal_store.state_token(session) != token0:
             note = "The dataset changed while Copilot was answering, so no action was proposed. Ask again."
         else:
@@ -76,7 +85,7 @@ async def copilot_message(request: Request, req: CopilotMessageRequest):
                 proposed = _public_proposal(proposal_store.create_proposal(session, payload, ref))
                 proposed_key = candidate_key(trusted)
     result["proposed_action"] = proposed
-    result["has_more_suggestions"] = any(candidate_key(c) != proposed_key for c in candidates)
+    result["has_more_suggestions"] = not stale and any(candidate_key(c) != proposed_key for c in candidates)
     result["proposal_note"] = note
     if note:
         result["reply"] = f"{result['reply']}\n\nNote: no executable action was offered. {note}"

@@ -1,0 +1,46 @@
+﻿services:
+  backend:
+    build:
+      context: ./backend
+    expose:
+      - "8000"
+    env_file:
+      - .env
+    networks:
+      - beta_net
+    volumes:
+      - beta_data:/app/data
+    mem_limit: 2g
+    cpus: 2.0
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/readyz', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    restart: unless-stopped
+
+  frontend:
+    build:
+      context: ./frontend
+      args:
+        VITE_API_URL: ""
+    ports:
+      - "127.0.0.1:18083:80"
+    networks:
+      beta_net:
+        ipv4_address: 172.32.0.10
+    depends_on:
+      backend:
+        condition: service_healthy
+    restart: unless-stopped
+
+networks:
+  beta_net:
+    ipam:
+      config:
+        - subnet: 172.32.0.0/24
+
+volumes:
+  beta_data:
+    name: sg-beta-data

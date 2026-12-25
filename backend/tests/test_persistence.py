@@ -46,7 +46,7 @@ class TestPersistenceRoundTrip:
         assert loaded.log[0].params == {"value": "unknown"}
         assert loaded.pinned_charts[0]["id"] == "chart-1"
 
-    def test_undo_after_reload_frees_the_orphaned_version_file(self, isolated_data_dir):
+    def test_undo_after_reload_keeps_the_undone_version_recoverable(self, isolated_data_dir):
         store1 = SessionStore()
         session = store1.create(filename="t.csv", df=pd.DataFrame({"a": [1]}))
         did = session.dataset_id
@@ -59,12 +59,18 @@ class TestPersistenceRoundTrip:
         store2 = SessionStore()
         loaded = store2.get(did)
         assert loaded.undo() is True
-        assert sorted(p.name for p in version_dir.glob("*.pkl")) == ["v1.pkl"]
+        # The active history is back to V1, but the undone version was NOT destroyed: it lives on as a redo snapshot.
+        names = sorted(p.name for p in version_dir.glob("*.pkl"))
+        assert "v1.pkl" in names and "v2.pkl" not in names
+        assert len([n for n in names if n.startswith("redo-")]) == 1
 
-        # And the truncation itself persisted — a third fresh store agrees.
+        # The undo itself persisted -- and so did the ability to redo it -- across another simulated restart.
         store3 = SessionStore()
         loaded3 = store3.get(did)
         assert loaded3.version_number == 1
+        assert loaded3.can_redo is True
+        assert loaded3.redo() is True
+        assert loaded3.current["a"].tolist() == [2]
 
     def test_unknown_dataset_id_returns_none_not_an_error(self, isolated_data_dir):
         store = SessionStore()

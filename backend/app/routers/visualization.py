@@ -65,6 +65,7 @@ async def pin_chart(req: PinChartRequest):
     session.add_pinned_chart({
         "id": str(uuid.uuid4()), "chart_type": req.chart_type, "columns": req.columns,
         "title": req.title, "pinned_at_version": session.version_number,
+        "pinned_fingerprint": session.current_fingerprint(),
     })
     return await get_dashboard(req.dataset_id)
 
@@ -80,8 +81,12 @@ async def unpin_chart(req: UnpinChartRequest):
 async def get_dashboard(dataset_id: str):
     session = _get_session(dataset_id)
     charts = []
+    fingerprint = session.current_fingerprint()
     for spec in session.pinned_charts:
-        stale = spec["pinned_at_version"] != session.version_number
+        # Version NUMBERS can repeat with different content (undo, then a different cleaning step), so staleness is
+        # decided by content identity; charts pinned before fingerprints existed fall back to the version number.
+        pinned_fp = spec.get("pinned_fingerprint")
+        stale = (pinned_fp != fingerprint) if pinned_fp else (spec["pinned_at_version"] != session.version_number)
         try:
             built = build_chart(session.current, spec["chart_type"], spec["columns"])
             charts.append(DashboardChart(

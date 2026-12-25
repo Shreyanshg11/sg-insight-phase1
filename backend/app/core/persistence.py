@@ -26,6 +26,7 @@ deployment, swap `to_pickle`/`read_pickle` below for `to_parquet`/
 import json
 import os
 import pickle
+import re
 import sqlite3
 import shutil
 import tempfile
@@ -190,6 +191,40 @@ def get_user_by_id(user_id: str) -> Optional[dict]:
     return dict(row) if row else None
 
 
+def get_password_hash(user_id: str) -> Optional[str]:
+    with _connect() as conn:
+        row = conn.execute("SELECT password_hash FROM users WHERE user_id = ?", (user_id,)).fetchone()
+    return row["password_hash"] if row else None
+
+
+def list_users() -> list[dict]:
+    with _connect() as conn:
+        rows = conn.execute("SELECT user_id, username, active, created_at FROM users ORDER BY username_key").fetchall()
+    return [dict(r) for r in rows]
+
+
+def set_user_password(username: str, password_hash: str) -> Optional[str]:
+    """Operator-only reset. Returns the user id, or None when there is no such account."""
+    if not isinstance(password_hash, str) or not password_hash.startswith("scrypt$"):
+        raise ValueError("A scrypt password hash is required.")
+    user = get_user(username)
+    if not user:
+        return None
+    with _connect() as conn:
+        conn.execute("UPDATE users SET password_hash = ? WHERE user_id = ?", (password_hash, user["user_id"]))
+    return user["user_id"]
+
+
+def set_user_active(username: str, active: bool) -> Optional[str]:
+    """Disabling keeps every dataset; it only blocks sign-in and existing sessions."""
+    user = get_user(username)
+    if not user:
+        return None
+    with _connect() as conn:
+        conn.execute("UPDATE users SET active = ? WHERE user_id = ?", (int(active), user["user_id"]))
+    return user["user_id"]
+
+
 def user_count() -> int:
     with _connect() as conn:
         return int(conn.execute("SELECT COUNT(*) FROM users WHERE active = 1").fetchone()[0])
@@ -253,14 +288,58 @@ def _version_path(dataset_id: str, version_number: int) -> Path:
     return VERSIONS_DIR / dataset_id / f"v{version_number}.pkl"
 
 
+_ASIDE_NAME = re.compile(r"(?:redo|arch)-[0-9a-f]{32}\.pkl")
+
+
+def _aside_path(dataset_id: str, filename: str) -> Path:
+    dataset_id = _validated_dataset_id(dataset_id)
+    if not isinstance(filename, str) or not _ASIDE_NAME.fullmatch(filename):
+        raise ValueError("Invalid snapshot file name")
+    return VERSIONS_DIR / dataset_id / filename
+
+
 @storage_locked
-def save_session(session, *, write_current_version: bool = False) -> None:
+def write_aside_frame(dataset_id: str, df: pd.DataFrame, prefix: str = "redo") -> str:
+    """Durably store a dataset version that has left the active history (undo / restore) so it can be brought back.
+    Returns the snapshot's file name. Written atomically; never overwrites an existing file."""
+    dataset_id = _validated_dataset_id(dataset_id)
+    if prefix not in {"redo", "arch"}:
+        raise ValueError("Invalid snapshot prefix")
+    _ensure_dirs()
+    session_dir = VERSIONS_DIR / dataset_id
+    session_dir.mkdir(parents=True, exist_ok=True)
+    _ensure_capacity(int(df.memory_usage(index=True, deep=True).sum()))
+    name = f"{prefix}-{uuid.uuid4().hex}.pkl"
+    with tempfile.NamedTemporaryFile(dir=session_dir, prefix=".aside-", suffix=".tmp", delete=False) as f:
+        temporary = Path(f.name)
+        pickle.dump(df, f, protocol=pickle.HIGHEST_PROTOCOL)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(temporary, session_dir / name)
+    return name
+
+
+@storage_locked
+def read_aside_frame(dataset_id: str, filename: str) -> pd.DataFrame:
+    path = _aside_path(dataset_id, filename)
+    if not path.is_file():
+        raise RuntimeError("A saved snapshot needed for this operation is missing on disk; nothing was changed.")
+    try:
+        with open(path, "rb") as f:
+            return pickle.load(f)
+    except Exception as exc:
+        raise RuntimeError("A saved snapshot is corrupt and could not be loaded; nothing was changed.") from exc
+
+
+@storage_locked
+def save_session(session, *, write_current_version: bool = False, retire_numbers=()) -> None:
     """
     Upserts everything about `session`: metadata, the full action log
     (small — cheap to rewrite wholesale each time), and any version
-    DataFrames not yet on disk. Also deletes version files beyond the
-    session's current version count, so undo/restore actually frees that
-    version's storage rather than leaving orphaned files behind.
+    DataFrames not yet on disk. A version file beyond the session's current
+    version count is deleted ONLY when the caller lists it in `retire_numbers`
+    (its content has already been preserved as a redo/archive snapshot).
+    Nothing else is ever unlinked here: undo/restore must not destroy history.
     """
     dataset_id = _validated_dataset_id(session.dataset_id)
     owner_id = getattr(session, "owner_id", None)
@@ -298,16 +377,17 @@ def save_session(session, *, write_current_version: bool = False) -> None:
             """
             INSERT INTO sessions
                 (dataset_id, owner_id, filename, investigation_goal, goal_keywords,
-                 pinned_charts, version_count, created_at)
+                 pinned_charts, version_count, created_at, history_extra)
             VALUES (?, ?, ?, ?, ?, ?, ?,
-                    COALESCE((SELECT created_at FROM sessions WHERE dataset_id = ?), ?))
+                    COALESCE((SELECT created_at FROM sessions WHERE dataset_id = ?), ?), ?)
             ON CONFLICT(dataset_id) DO UPDATE SET
                 owner_id = excluded.owner_id,
                 filename = excluded.filename,
                 investigation_goal = excluded.investigation_goal,
                 goal_keywords = excluded.goal_keywords,
                 pinned_charts = excluded.pinned_charts,
-                version_count = excluded.version_count
+                version_count = excluded.version_count,
+                history_extra = excluded.history_extra
             WHERE sessions.owner_id = excluded.owner_id
             """,
             (
@@ -315,6 +395,8 @@ def save_session(session, *, write_current_version: bool = False) -> None:
                 json.dumps(session.goal_keywords), json.dumps(session.pinned_charts),
                 session.version_number,
                 session.dataset_id, datetime.now(timezone.utc).isoformat(),
+                json.dumps({"redo": list(getattr(session, "redo_stack", [])),
+                            "archived": list(getattr(session, "archived_branches", []))}),
             ),
         )
         conn.execute("DELETE FROM log_entries WHERE dataset_id = ?", (session.dataset_id,))
@@ -333,8 +415,9 @@ def save_session(session, *, write_current_version: bool = False) -> None:
                 ),
             )
 
-    # Remove versions only after the new authoritative count is committed.
-    for n in existing_numbers - current_numbers:
+    # Only version files whose content already lives on as a redo/archive snapshot may be removed, and only after
+    # the new authoritative metadata is committed. Any other file beyond the count is left untouched.
+    for n in (set(retire_numbers) & (existing_numbers - current_numbers)):
         try:
             _version_path(session.dataset_id, n).unlink(missing_ok=True)
         except OSError:
@@ -388,6 +471,22 @@ def load_session_data(dataset_id: str, owner_id: str | None = None) -> Optional[
         }
         for r in log_rows
     ]
+    # The log must have exactly one entry per version after the original. A mismatch (older build, interrupted write)
+    # is repaired in memory only -- never by deleting anything -- so the UI keeps working and nothing is lost.
+    expected_log = len(versions) - 1
+    if len(log) > expected_log:
+        log = log[:expected_log]
+    while len(log) < expected_log:
+        log.append({"step": "unknown", "action": "unknown", "column": None,
+                    "reason": "Action-log entry missing from storage for this version.", "confidence": None,
+                    "params": {}, "timestamp": datetime.now(timezone.utc).isoformat(),
+                    "rows_affected": None, "result_summary": "Log entry unavailable (recovered after inconsistent storage)."})
+    try:
+        extra = json.loads(row["history_extra"]) if "history_extra" in row.keys() and row["history_extra"] else {}
+    except ValueError:
+        extra = {}
+    if not isinstance(extra, dict):
+        extra = {}
 
     return {
         "filename": row["filename"],
@@ -397,7 +496,69 @@ def load_session_data(dataset_id: str, owner_id: str | None = None) -> Optional[
         "pinned_charts": json.loads(row["pinned_charts"]),
         "versions": versions,
         "log": log,
+        "redo": extra.get("redo") if isinstance(extra.get("redo"), list) else [],
+        "archived": extra.get("archived") if isinstance(extra.get("archived"), list) else [],
     }
+
+
+@storage_locked
+def list_sessions(owner_id: str) -> list[dict]:
+    """Metadata only (never opens a pickle): the caller's datasets, most recently used first."""
+    ensure_schema()
+    with _connect() as conn:
+        rows = conn.execute(
+            "SELECT dataset_id, filename, investigation_goal, pinned_charts, version_count, created_at, touched_at "
+            "FROM sessions WHERE owner_id = ? ORDER BY COALESCE(touched_at, created_at) DESC, created_at DESC",
+            (owner_id,),
+        ).fetchall()
+    out = []
+    for r in rows:
+        try:
+            pinned = len(json.loads(r["pinned_charts"]))
+        except ValueError:
+            pinned = 0
+        out.append({"dataset_id": r["dataset_id"], "filename": r["filename"],
+                    "investigation_goal": r["investigation_goal"], "version_count": int(r["version_count"]),
+                    "pinned_chart_count": pinned, "created_at": r["created_at"],
+                    "last_used_at": r["touched_at"] or r["created_at"]})
+    return out
+
+
+@storage_locked
+def audit_sessions() -> list[dict]:
+    """Read-only consistency report between the database and the files on disk. Fixes nothing, deletes nothing."""
+    issues: list[dict] = []
+    with _connect() as conn:
+        rows = conn.execute("SELECT * FROM sessions").fetchall()
+        log_counts = {r[0]: r[1] for r in conn.execute("SELECT dataset_id, COUNT(*) FROM log_entries GROUP BY dataset_id")}
+    for row in rows:
+        dataset_id = row["dataset_id"]
+        count = int(row["version_count"])
+        session_dir = VERSIONS_DIR / dataset_id
+        present = {int(p.stem[1:]) for p in session_dir.glob("v*.pkl") if p.stem[1:].isdigit()} if session_dir.is_dir() else set()
+        for n in range(1, count + 1):
+            if n not in present:
+                issues.append({"dataset_id": dataset_id, "issue": "missing_version_file", "version": n})
+        referenced = set()
+        try:
+            extra = json.loads(row["history_extra"]) if row["history_extra"] else {}
+        except ValueError:
+            extra = {}
+            issues.append({"dataset_id": dataset_id, "issue": "unreadable_history_extra"})
+        entries = list(extra.get("redo", []))
+        for branch in extra.get("archived", []):
+            entries.extend(branch.get("entries", []))
+        for entry in entries:
+            name = entry.get("file")
+            referenced.add(name)
+            if not (session_dir / str(name)).is_file():
+                issues.append({"dataset_id": dataset_id, "issue": "missing_snapshot_file", "file": name})
+        for n in sorted(present - set(range(1, count + 1))):
+            issues.append({"dataset_id": dataset_id, "issue": "orphan_version_file", "version": n})
+        if log_counts.get(dataset_id, 0) != count - 1:
+            issues.append({"dataset_id": dataset_id, "issue": "log_count_mismatch",
+                           "log_entries": log_counts.get(dataset_id, 0), "expected": count - 1})
+    return issues
 
 
 @storage_locked
@@ -421,6 +582,21 @@ def check_storage() -> None:
         raise RuntimeError("Persistent storage is below its configured free-space reserve")
 
 
+def _backup_before_migration(conn, label: str) -> None:
+    """One-time consistent copy of the database next to it before a schema change. Never overwrites an existing copy."""
+    target = DATA_DIR / f"sessions.db.pre-{label}.bak"
+    if target.exists():
+        return
+    temporary = target.with_suffix(".bak.tmp")
+    temporary.unlink(missing_ok=True)
+    copy = sqlite3.connect(temporary)
+    try:
+        conn.backup(copy)
+    finally:
+        copy.close()
+    os.replace(temporary, target)
+
+
 _DATASET_SCOPED_TABLES = ("copilot_proposals", "recommendation_status", "recommendation_events")
 
 
@@ -433,6 +609,31 @@ def ensure_schema() -> None:
             conn.execute("ALTER TABLE sessions ADD COLUMN touched_at TEXT")
         if cols and "owner_id" not in cols:
             conn.execute("ALTER TABLE sessions ADD COLUMN owner_id TEXT")
+        if cols and "history_extra" not in cols:
+            # Redo stack + archived (branched-off) history as JSON. NULL on every pre-existing row == "none".
+            _backup_before_migration(conn, "history-extra")
+            conn.execute("ALTER TABLE sessions ADD COLUMN history_extra TEXT")
+        if cols and "content_hash" not in cols:
+            _backup_before_migration(conn, "content-hash")
+            conn.execute("ALTER TABLE sessions ADD COLUMN content_hash TEXT")
+
+
+@storage_locked
+def set_content_hash(dataset_id: str, owner_id: str, digest: str) -> None:
+    ensure_schema()
+    with _connect() as conn:
+        conn.execute("UPDATE sessions SET content_hash = ? WHERE dataset_id = ? AND owner_id = ?",
+                     (digest, _validated_dataset_id(dataset_id), owner_id))
+
+
+@storage_locked
+def find_by_content_hash(owner_id: str, digest: str) -> Optional[str]:
+    """The caller's own most recently used dataset created from exactly these file bytes."""
+    ensure_schema()
+    with _connect() as conn:
+        row = conn.execute("SELECT dataset_id FROM sessions WHERE owner_id = ? AND content_hash = ? "
+                           "ORDER BY COALESCE(touched_at, created_at) DESC LIMIT 1", (owner_id, digest)).fetchone()
+    return row["dataset_id"] if row else None
 
 
 @storage_locked

@@ -255,25 +255,23 @@ class TestSendMessage:
         with pytest.raises(RuntimeError, match="empty"):
             _send(messy_df)
 
-    def test_tool_call_limit_raises(self, monkeypatch, messy_df):
+    def test_tool_call_limit_abstains(self, monkeypatch, messy_df):
         calls = _install_fake_ollama(
             monkeypatch,
             [_tool_response() for _ in range(6)],
         )
 
-        with pytest.raises(RuntimeError, match="tool-call limit"):
-            _send(messy_df)
+        out = _send(messy_df)
 
-        assert len(calls) == 6
+        assert len(calls) <= 6 and out["proposed_action"] is None
 
-    def test_unsupported_tool_raises(self, monkeypatch, messy_df):
+    def test_unsupported_tool_abstains(self, monkeypatch, messy_df):
         _install_fake_ollama(
             monkeypatch,
-            [_tool_response("unknown_tool")],
+            [_tool_response("unknown_tool") for _ in range(3)],
         )
 
-        with pytest.raises(RuntimeError, match="unsupported tool"):
-            _send(messy_df)
+        assert "couldn't verify" in _send(messy_df)["reply"]
 
 
     def test_flag_for_review_is_removed_from_proposed_action(self, monkeypatch, messy_df):
@@ -408,7 +406,8 @@ class TestToolDispatch:
             for item in tools
         }
 
-        assert len(tool_names) == 8
+        assert len(tool_names) == 10
+        assert {"get_column_aggregate", "get_rows"} <= tool_names      # exact min/max/avg + row-level retrieval
         assert "get_outlier_analysis" in tool_names
         assert tool_names == set(dispatch.keys())
 

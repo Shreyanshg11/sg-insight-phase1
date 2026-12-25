@@ -17,7 +17,7 @@ PUBLIC = {"/", "/api/auth/status", "/api/auth/login", "/api/auth/bootstrap", "/a
 @pytest.fixture
 def secured(monkeypatch):
     monkeypatch.setenv("SG_INSIGHT_AUTH_PASSWORD_HASH", hash_password(PASSWORD))
-    monkeypatch.setenv("SG_INSIGHT_SESSION_SECRET", "test-signing-key-with-at-least-32-bytes")
+    monkeypatch.setenv("SG_INSIGHT_SESSION_SECRET", "test-only-session-secret-00000000000000000000000000000000")
     monkeypatch.setenv("SG_INSIGHT_RATE_LIMIT_ENABLED", "false")
 
 

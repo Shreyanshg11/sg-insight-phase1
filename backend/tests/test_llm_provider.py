@@ -576,15 +576,23 @@ def test_cloudflare_model_sending_group_by_as_a_json_string_still_gets_its_table
     assert len(seen) == 2
 
 
-def test_cloudflare_model_gets_the_column_hint_in_the_next_request_and_corrects_itself(cf, monkeypatch):
+def test_cloudflare_case_only_column_mismatch_is_resolved_without_a_retry(cf, monkeypatch):
+    seen = strict_cloudflare(monkeypatch, [group_call(["region"], "call_1"), completion("Done.")])
+    assert_revenue_by_region(run_copilot())
+    assert len(seen) == 2
+    second = json.loads(seen[1].content)["messages"]
+    assert second[3]["tool_call_id"] == "call_1" and "error" not in json.loads(second[3]["content"])
+
+
+def test_cloudflare_model_gets_the_column_error_in_the_next_request_and_corrects_itself(cf, monkeypatch):
     def model(request):
         messages = json.loads(request.content)["messages"]
         last = messages[-1]
-        if last["role"] == "tool" and "Did you mean 'Region'" in last["content"]:
+        if last["role"] == "tool" and "No column named 'Regio'" in last["content"]:
             return group_call(["Region"], "call_2")
         if last["role"] == "tool":
             return completion("Done.")
-        return group_call(["region"], "call_1")
+        return group_call(["Regio"], "call_1")
     seen = mock_http(monkeypatch, [model])
     assert_revenue_by_region(run_copilot())
     assert len(seen) == 3
@@ -592,7 +600,8 @@ def test_cloudflare_model_gets_the_column_hint_in_the_next_request_and_corrects_
     assert [m["role"] for m in third] == ["system", "user", "assistant", "tool", "assistant", "tool"]
     assert third[2]["tool_calls"][0]["id"] == third[3]["tool_call_id"] == "call_1"
     assert third[4]["tool_calls"][0]["id"] == third[5]["tool_call_id"] == "call_2"
-    assert "Did you mean 'Region'" in json.loads(third[3]["content"])["error"]
+    error = json.loads(third[3]["content"])["error"]
+    assert "No column named 'Regio'" in error and "'Region', 'Revenue'" in error
 
 
 # ---------------------------------------------------------------- full Cloudflare history for a repeated tool call

@@ -101,7 +101,7 @@ export default function VersionHistory({ datasetId, versions, currentVersion, on
               {v.version !== currentVersion && (
                 confirmingRestore === v.version ? (
                   <>
-                    <span className="font-mono text-[11px] text-signal-red">Discards V{v.version + 1}+. Confirm?</span>
+                    <span className="font-mono text-[11px] text-signal-red">Later versions are kept and can be redone. Confirm?</span>
                     <button
                       onClick={() => { onRestore(v.version); setConfirmingRestore(null); }}
                       className="rounded bg-signal-red px-2 py-1 font-mono text-[11px] text-graphite-950 hover:bg-signal-red/90"

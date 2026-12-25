@@ -38,7 +38,13 @@ async def list_versions(dataset_id: str):
                 confidence=entry.confidence, rows=len(df), columns=len(df.columns),
                 result_summary=entry.result_summary,
             ))
-    return VersionListResponse(dataset_id=dataset_id, current_version=session.version_number, versions=versions)
+    branches = [{"id": b["id"], "archived_at": b.get("archived_at"), "base_version": b.get("base_version"),
+                 "versions": len(b.get("entries", [])),
+                 "recoverable_now": b.get("base_version") == session.version_number
+                 and b.get("base_fingerprint") == session.current_fingerprint()}
+                for b in session.archived_branches]
+    return VersionListResponse(dataset_id=dataset_id, current_version=session.version_number, versions=versions,
+                               can_redo=session.can_redo, redo_count=len(session.redo_stack), archived_branches=branches)
 
 
 @router.get("/{dataset_id}/versions/compare", response_model=VersionCompareResponse)
@@ -60,7 +66,23 @@ def restore_version(dataset_id: str, version_number: int):
             raise HTTPException(status_code=400,
                                  detail=f"Invalid version {version_number} — this dataset has versions "
                                         f"1..{session.version_number}.")
-        return RestoreVersionResponse(dataset_id=dataset_id, current_version=session.version_number, success=True)
+        return RestoreVersionResponse(dataset_id=dataset_id, current_version=session.version_number, success=True,
+                                      can_redo=session.can_redo)
+
+
+@router.post("/{dataset_id}/versions/branches/{branch_id}/recover", response_model=RestoreVersionResponse)
+def recover_branch(dataset_id: str, branch_id: str):
+    """Brings an archived branch back as the redo chain (only at the version it branched from)."""
+    with dataset_lock(dataset_id):
+        session = _get_session(dataset_id)
+        try:
+            ok = session.recover_branch(branch_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        if not ok:
+            raise HTTPException(status_code=404, detail="No archived branch with that id.")
+        return RestoreVersionResponse(dataset_id=dataset_id, current_version=session.version_number, success=True,
+                                      can_redo=session.can_redo)
 
 
 @router.get("/{dataset_id}/versions/{version_number}/export")

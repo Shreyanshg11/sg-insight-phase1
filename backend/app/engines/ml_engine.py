@@ -113,6 +113,13 @@ def recommend_models(df: pd.DataFrame) -> list[dict]:
             classification.append(col)
     notes = ["Target suitability is inferred from dtype and distinct-value count; choose a target that matches your question.",
              "Rows with missing targets are excluded. Missing feature values are imputed within the training split."]
+    if len(df) < 30:
+        notes.append(f"This dataset has {len(df)} rows. Holdout evaluation requires at least 30 non-missing target rows; use a larger dataset before training.")
+    for col in targets:
+        values = df[col].dropna()
+        distinct = int(values.nunique())
+        if distinct >= 5 and len(values) and distinct / len(values) > 0.5:
+            notes.append(f"Target '{col}' has {distinct} classes across {len(values)} non-missing rows; this high-cardinality target is not suitable for classification without substantially more examples per class.")
     result = []
     if classification:
         result.append({"task": "classification", "target_candidates": classification[:10],
