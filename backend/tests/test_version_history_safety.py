@@ -92,7 +92,8 @@ class TestUndoRedoRestore(HistoryBase):
         self.assertNotEqual(s.current_fingerprint(), before)
 
     def test_fingerprint_is_content_based(self):
-        self.assertEqual(frame_fingerprint(pd.DataFrame({"a": [1, 2]})), frame_fingerprint(pd.DataFrame({"a": [1, 2]})))
+        original = pd.DataFrame({"a": [1, 2]})
+        self.assertEqual(frame_fingerprint(original.copy(deep=True)), frame_fingerprint(original))
         self.assertNotEqual(frame_fingerprint(pd.DataFrame({"a": [1, 2]})), frame_fingerprint(pd.DataFrame({"a": [1, 3]})))
 
     def test_multiple_cleanings_undo_restore_restart_consistency(self):

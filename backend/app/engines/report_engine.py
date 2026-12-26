@@ -509,6 +509,16 @@ def _svg_scatter_plot(points: list[dict], col_a: str, col_b: str) -> str:
         for p in points
     )
 
+    return (
+        f'<svg viewBox="0 0 {width} {height}" style="width:100%;max-width:520px;background:#fff;'
+        f'border:1px solid #ddd;border-radius:6px">'
+        f'<line x1="{pad}" y1="{height - pad}" x2="{width - pad}" y2="{height - pad}" stroke="#ccc"/>'
+        f'<line x1="{pad}" y1="{pad}" x2="{pad}" y2="{height - pad}" stroke="#ccc"/>'
+        f'<text x="{width / 2:.0f}" y="{height - 6}" font-size="10" text-anchor="middle" fill="#777">{_svg_esc(col_a)}</text>'
+        f'<text x="12" y="{height / 2:.0f}" font-size="10" text-anchor="middle" fill="#777" '
+        f'transform="rotate(-90 12 {height / 2:.0f})">{_svg_esc(col_b)}</text>'
+        f'{circles}</svg>'
+    )
 
 def _svg_pie_chart(slices: list[dict]) -> str:
     """Small, self-contained HTML report chart built from verified counts."""
@@ -542,16 +552,6 @@ def _svg_pie_chart(slices: list[dict]) -> str:
         for index, item in enumerate(slices)
     )
     return f'<svg role="img" aria-label="Category share pie chart" viewBox="0 0 600 300" style="width:100%;max-width:600px;background:#fff">{"".join(paths)}{legend}</svg>'
-    return (
-        f'<svg viewBox="0 0 {width} {height}" style="width:100%;max-width:520px;background:#fff;'
-        f'border:1px solid #ddd;border-radius:6px">'
-        f'<line x1="{pad}" y1="{height - pad}" x2="{width - pad}" y2="{height - pad}" stroke="#ccc"/>'
-        f'<line x1="{pad}" y1="{pad}" x2="{pad}" y2="{height - pad}" stroke="#ccc"/>'
-        f'<text x="{width / 2:.0f}" y="{height - 6}" font-size="10" text-anchor="middle" fill="#777">{_svg_esc(col_a)}</text>'
-        f'<text x="12" y="{height / 2:.0f}" font-size="10" text-anchor="middle" fill="#777" '
-        f'transform="rotate(-90 12 {height / 2:.0f})">{_svg_esc(col_b)}</text>'
-        f'{circles}</svg>'
-    )
 
 
 def _svg_box_plot(groups: list[dict]) -> str:

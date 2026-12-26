@@ -1,3 +1,4 @@
+import { focusWhenScrollable } from "../../lib/focusWhenScrollable.js";
 import { parseInline, parseMarkdown } from "../../lib/markdown.js";
 
 const TAGS = { code: "code", strong: "strong", em: "em" };
@@ -25,7 +26,7 @@ function Block({ block }) {
   }
   if (block.type === "table") {
     return (
-      <div className="md-table" tabIndex={0} role="region" aria-label="Results table">
+      <section className="md-table" ref={focusWhenScrollable} aria-label="Results table">
         <table>
           <thead>
             <tr>{block.header.map((cell, i) => <th key={i} style={{ textAlign: block.align[i] }}><Inline text={cell} /></th>)}</tr>
@@ -36,7 +37,7 @@ function Block({ block }) {
             ))}
           </tbody>
         </table>
-      </div>
+      </section>
     );
   }
   return <p><Inline text={block.text} /></p>;

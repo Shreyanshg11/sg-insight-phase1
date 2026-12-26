@@ -38,3 +38,30 @@ test("inline formatting keeps snake_case and treats HTML as text", () => {
   assert.equal(parseInline("_Computed from employee_attrition.csv._")[0].text, "Computed from employee_attrition.csv.");
   assert.deepEqual(parseInline("<img src=x onerror=alert(1)>"), [{ type: "text", text: "<img src=x onerror=alert(1)>" }]);
 });
+
+test("long adversarial input is parsed quickly", () => {
+  const spaces = " ".repeat(20000);
+  const started = Date.now();
+  parseMarkdown(`#${spaces}\u2028x\n-${spaces}\u2028x\n1.${spaces}\u2028x\n|a|\n|${spaces}x`);
+  parseInline("*a ".repeat(5000));
+  parseInline("_".repeat(20000) + "x");
+  assert.ok(Date.now() - started < 2000);
+});
+
+test("separator, list and italic rules are unchanged", () => {
+  assert.equal(parseMarkdown("a | b\n:--- | ---:\n| 1 | 2 |")[0].type, "table");
+  assert.equal(parseMarkdown("|a|\n|--|")[0].type, "paragraph");
+  assert.deepEqual(parseInline("*one two* and 2 * 3 * 4").map((p) => p.type), ["em", "text"]);
+});
+
+test("tables with and without outer pipes, every alignment marker", () => {
+  for (const md of ["|a|b|c|\n|:---|:---:|---:|\n|1|2|3|", "a|b|c\n:---|:---:|---:\n|1|2|3|"]) {
+    assert.deepEqual(parseMarkdown(md)[0].align, ["left", "center", "right"]);
+  }
+});
+
+test("malformed separators are rejected", () => {
+  for (const md of ["|a|b|\n|---|x|", "|a|b|\n||---|", "|a|b|\n|--|--|", "|a|b|\n|---|"]) {
+    assert.equal(parseMarkdown(md)[0].type, "paragraph", md);
+  }
+});

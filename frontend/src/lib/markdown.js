@@ -1,9 +1,10 @@
 // Small Markdown-to-blocks parser for Copilot replies. It returns plain data (never HTML), so React escapes all text.
-const HEADING = /^(#{1,6})\s+(.*)$/;
-const BULLET = /^\s*[-*+]\s+(.*)$/;
-const NUMBERED = /^\s*(\d+)[.)]\s+(.*)$/;
+// After the required whitespace each capture starts with a non-space (or is empty), so there is only one way to match.
+const HEADING = /^(#{1,6})\s+(\S.*|)$/;
+const BULLET = /^\s*[-*+]\s+(\S.*|)$/;
+const NUMBERED = /^\s*(\d+)[.)]\s+(\S.*|)$/;
 const FENCE = /^\s*```/;
-const SEPARATOR = /^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)*\|?\s*$/;
+const SEPARATOR_CELL = /^:?-{3,}:?$/;
 
 export function splitRow(line) {
   const cells = [""];
@@ -18,8 +19,13 @@ export function splitRow(line) {
   return cells.map((c) => c.trim());
 }
 
+const isSeparator = (line) => {
+  const cells = splitRow(line);
+  return cells.length > 0 && cells.every((c) => SEPARATOR_CELL.test(c));
+};
+
 const isTableStart = (lines, i) =>
-  lines[i].includes("|") && lines[i + 1]?.includes("|") && SEPARATOR.test(lines[i + 1]) &&
+  lines[i].includes("|") && lines[i + 1]?.includes("|") && isSeparator(lines[i + 1]) &&
   splitRow(lines[i]).length === splitRow(lines[i + 1]).length;
 
 const startsBlock = (lines, i) =>
@@ -69,10 +75,10 @@ export function parseMarkdown(source) {
 // Inline: `code`, **bold**, *italic*, and a whole line wrapped in _underscores_ (the Copilot footer).
 // Underscores inside words (job_role, satisfaction_score) are never treated as formatting.
 export function parseInline(text) {
-  const whole = String(text).match(/^_(.+)_$/s);
-  if (whole) return [{ type: "em", text: whole[1] }];
-  return String(text)
-    .split(/(`[^`\n]+`|\*\*[^*\n]+\*\*|(?<![\w*])\*[^\s*](?:[^*\n]*[^\s*])?\*(?![\w*]))/)
+  const source = String(text);
+  if (source.length > 2 && source.startsWith("_") && source.endsWith("_")) return [{ type: "em", text: source.slice(1, -1) }];
+  return source
+    .split(/(`[^`\n]+`|\*\*[^*\n]+\*\*|(?<![\w*])\*(?![\s*])[^*\n]+(?<![\s*])\*(?![\w*]))/)
     .filter(Boolean)
     .map((part) => {
       if (part.length > 2 && part.startsWith("`") && part.endsWith("`")) return { type: "code", text: part.slice(1, -1) };

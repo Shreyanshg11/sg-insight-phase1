@@ -10,9 +10,15 @@ _TABLE = ("CREATE TABLE IF NOT EXISTS audit_events (id INTEGER PRIMARY KEY AUTOI
           "event TEXT NOT NULL, user_id TEXT NOT NULL, target TEXT NOT NULL)")
 
 
+def _log_safe(value) -> str:
+    """Keeps a value on one log line, so it cannot forge further entries."""
+    text = str(value).replace("\r", "\\r").replace("\n", "\\n")
+    return "".join(c if c.isprintable() else repr(c)[1:-1] for c in text)
+
+
 def record(event: str, user_id: str = "", target: str = "") -> None:
     """Never raises: a full disk or locked database must not break the request being audited."""
-    logger.info("audit event=%s user=%s target=%s", event, user_id, target)
+    logger.info("audit event=%s user=%s target=%s", _log_safe(event), _log_safe(user_id), _log_safe(target))
     try:
         with persistence._connect() as conn:
             conn.execute(_TABLE)

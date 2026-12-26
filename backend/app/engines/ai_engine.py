@@ -102,12 +102,11 @@ def _check_grounding(texts: list[str], result: dict) -> list[dict]:
         for match in re.finditer(_GROUNDING_PATTERN, text):
             token = match.group(0)
             bare = token.rstrip("%").replace(",", "")
-            factor = 1.0
             if bare and bare[-1] in "KkMmBb":
                 factor = _SUFFIX_FACTORS[bare[-1].lower()]
                 bare = bare[:-1]
                 try:
-                    bare = repr(float(bare) * factor).rstrip("0").rstrip(".") if factor != 1.0 else bare
+                    bare = repr(float(bare) * factor).rstrip("0").rstrip(".")
                 except ValueError:
                     pass
 
@@ -157,7 +156,8 @@ def _strip_markdown_fences(text: str) -> str:
             cleaned,
             flags=re.IGNORECASE,
         )
-        cleaned = re.sub(r"\s*```$", "", cleaned)
+        if cleaned.endswith("```"):
+            cleaned = cleaned[:-3]
 
     return cleaned.strip()
 
@@ -420,7 +420,7 @@ def _check_dataset_semantics(
         # Match only actual dataset columns as complete identifiers.
         matched_outlier_columns = []
         # Associate a column with outliers only inside the same clause, and never for a negated clause.
-        clauses = [c for c in re.split(r"(?<=[.!?;])\s+|\n+|,?\s+\b(?:but|while|whereas|although|however)\b", text)
+        clauses = [c for c in re.split(r"(?<=[.!?;])\s+|\n+|(?:,|(?<![\s,]))\s+(?:but|while|whereas|although|however)\b", text)
                    if outlier_pattern.search(c) and not no_outlier_pattern.search(c)]
         for column in known_columns:
             column_pattern = re.compile(

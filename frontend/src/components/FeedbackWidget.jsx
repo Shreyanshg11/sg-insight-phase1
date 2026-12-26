@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { submitFeedback, listFeedback, updateFeedback, feedbackScreenshotUrl } from "../api/client";
+import { settle } from "../lib/settle.js";
 
 const EMPTY = { title: "", description: "", category: "bug", severity: "medium" };
 const STATUSES = ["new", "under_review", "in_progress", "resolved", "closed"];
@@ -21,22 +22,26 @@ export default function FeedbackWidget() {
     listFeedback(params).then((r) => setReports(r.reports)).catch(() => setReports(null));
   };
 
-  const send = async () => {
+  const send = () => {
     setBusy(true);
     setMessage("");
-    try {
-      const result = await submitFeedback(form, file);
-      setForm(EMPTY);
-      setFile(null);
-      setMessage(`Sent. Report ID: ${result.id}`);
-    } catch (e) {
-      setMessage(typeof e.message === "string" ? e.message : "Check the title and description.");
-    } finally {
-      setBusy(false);
-    }
+    settle(() => submitFeedback(form, file), {
+      onSuccess: (result) => {
+        setForm(EMPTY);
+        setFile(null);
+        setMessage(`Sent. Report ID: ${result.id}`);
+      },
+      onError: setMessage,
+      onDone: () => setBusy(false),
+      fallback: "Check the title and description.",
+    });
   };
 
-  const change = (id, body) => updateFeedback(id, body).then(() => loadInbox()).catch((e) => setMessage(e.message));
+  const change = (id, body) => settle(() => updateFeedback(id, body), {
+    onSuccess: () => loadInbox(),
+    onError: setMessage,
+    fallback: "Could not update the report.",
+  });
 
   return (
     <div className="fixed bottom-4 left-4 z-50">
