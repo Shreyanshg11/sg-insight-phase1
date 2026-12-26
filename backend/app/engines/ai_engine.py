@@ -420,8 +420,17 @@ def _check_dataset_semantics(
         # Match only actual dataset columns as complete identifiers.
         matched_outlier_columns = []
         # Associate a column with outliers only inside the same clause, and never for a negated clause.
-        clauses = [c for c in re.split(r"(?<=[.!?;])\s+|\n+|(?:,|(?<![\s,]))\s+(?:but|while|whereas|although|however)\b", text)
-                   if outlier_pattern.search(c) and not no_outlier_pattern.search(c)]
+        clauses = [
+            c
+            for c in re.split(
+                r"(?<=[.!?;])\s+"
+                r"|\n+"
+                r"|(?<=[^\s,])\s+(?:but|while|whereas|although|however)\b"
+                r"|,\s+(?:but|while|whereas|although|however)\b",
+                text,
+            )
+            if outlier_pattern.search(c) and not no_outlier_pattern.search(c)
+        ]
         for column in known_columns:
             column_pattern = re.compile(
                 r"(?<![A-Za-z0-9_])"
