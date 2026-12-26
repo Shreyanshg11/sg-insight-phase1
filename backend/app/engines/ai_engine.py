@@ -38,6 +38,13 @@ confidence must be a number between 0 and 1.
 """
 
 
+# Grounding-specific pattern: a '-' directly after a digit is a range separator ("101-110"), not a minus sign, and an
+# optional K/M/B suffix ("10.5K") is part of the number.
+_GROUNDING_PATTERN = (r"(?<![A-Za-z_\d])-?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?(?:[eE][+-]?\d+)?"
+                      r"(?:[KkMmBb](?![A-Za-z_]))?%?(?![A-Za-z_])")
+_SUFFIX_FACTORS = {"k": 1e3, "m": 1e6, "b": 1e9}
+
+
 def _extract_numbers(text: str) -> list[str]:
     """Extract standalone numeric tokens."""
     return re.findall(_NUMBER_PATTERN, text)
@@ -92,9 +99,16 @@ def _check_grounding(texts: list[str], result: dict) -> list[dict]:
     unverified = []
 
     for text in texts:
-        for match in re.finditer(_NUMBER_PATTERN, text):
+        for match in re.finditer(_GROUNDING_PATTERN, text):
             token = match.group(0)
             bare = token.rstrip("%").replace(",", "")
+            if bare and bare[-1] in "KkMmBb":
+                factor = _SUFFIX_FACTORS[bare[-1].lower()]
+                bare = bare[:-1]
+                try:
+                    bare = repr(float(bare) * factor).rstrip("0").rstrip(".")
+                except ValueError:
+                    pass
 
             # Ignore small integers used as numbered-list markers.
             if _is_numbered_list_marker(text, match.start(), match.end(), bare):
@@ -142,7 +156,8 @@ def _strip_markdown_fences(text: str) -> str:
             cleaned,
             flags=re.IGNORECASE,
         )
-        cleaned = re.sub(r"\s*```$", "", cleaned)
+        if cleaned.endswith("```"):
+            cleaned = cleaned[:-3]
 
     return cleaned.strip()
 
@@ -289,6 +304,8 @@ STRICT RULES:
 7. Correlation does not establish causation.
 8. Explain practical business patterns without inventing facts.
 9. Use the supplied business_insights for specific segment, spending, and group-comparison evidence.
+9a. Treat business interpretations and possible explanations as hypotheses, not established facts.
+9b. Preserve original category labels and column names; never replace them with ordinal placeholders.
 10. Do not suggest PCA, clustering, forecasting, or predictive results as completed analyses unless explicitly present in the supplied findings.
 9. Mention limitations where evidence is insufficient.
 10. Do not claim that the dataset was modified.
@@ -402,6 +419,18 @@ def _check_dataset_semantics(
 
         # Match only actual dataset columns as complete identifiers.
         matched_outlier_columns = []
+        # Associate a column with outliers only inside the same clause, and never for a negated clause.
+        clauses = [
+            c
+            for c in re.split(
+                r"(?<=[.!?;])\s+"
+                r"|\n+"
+                r"|(?<=[^\s,])\s+(?:but|while|whereas|although|however)\b"
+                r"|,\s+(?:but|while|whereas|although|however)\b",
+                text,
+            )
+            if outlier_pattern.search(c) and not no_outlier_pattern.search(c)
+        ]
         for column in known_columns:
             column_pattern = re.compile(
                 r"(?<![A-Za-z0-9_])"
@@ -409,9 +438,8 @@ def _check_dataset_semantics(
                 + r"(?![A-Za-z0-9_])",
                 re.IGNORECASE,
             )
-            if column_pattern.search(text):
-                if outlier_pattern.search(text):
-                    matched_outlier_columns.append(column)
+            if any(column_pattern.search(c) for c in clauses):
+                matched_outlier_columns.append(column)
 
         for column in matched_outlier_columns:
             if column not in outlier_columns:
@@ -425,7 +453,12 @@ def _check_dataset_semantics(
                 })
 
         # A global claim of no outliers contradicts any verified outlier.
-        if outlier_columns and no_outlier_pattern.search(text):
+        if outlier_columns and any(
+            no_outlier_pattern.search(c) and not any(
+                re.search(r"(?<![A-Za-z0-9_])" + re.escape(col) + r"(?![A-Za-z0-9_])", c, re.IGNORECASE)
+                for col in known_columns if col not in outlier_columns)
+            for c in re.split(r"(?<=[.!?;])\s+|\n+", text)
+        ):
             unverified.append({
                 "figure": "Contradictory outlier claim",
                 "reason": (

@@ -204,7 +204,7 @@ export default function EDADatasetIntelligence({ datasetId }) {
             </p>
           </Section>
 
-          <Section title="Customer Segment Intelligence">
+          <Section title="Segment Intelligence">
             {segments.length === 0 ? (
               <p className="text-sm text-ink-400">No segment distribution findings are available.</p>
             ) : (
@@ -214,7 +214,7 @@ export default function EDADatasetIntelligence({ datasetId }) {
                   return (
                     <div key={column}>
                       <h4 className="mb-2 text-sm font-semibold text-ink-200">
-                        {label(column)}
+                        {column}
                       </h4>
                       {segmentRows.length > 0 ? (
                         <div className="overflow-x-auto">
@@ -412,7 +412,7 @@ export default function EDADatasetIntelligence({ datasetId }) {
             <p className="text-sm leading-relaxed text-ink-200">{result.observation || "No observation available."}</p>
           </Section>
 
-          <Section title="Business Interpretation">
+          <Section title="AI-generated hypotheses (not verified facts)">
             <p className="text-sm leading-relaxed text-ink-200">
               {result.business_meaning || "AI-generated business interpretation is unavailable. Refer to deterministic findings."}
             </p>

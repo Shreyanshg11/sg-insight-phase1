@@ -129,7 +129,25 @@ def undo_last_action(dataset_id: str):
     with dataset_lock(dataset_id):
         session = _get_session(dataset_id)
         success = session.undo()
-        return UndoResponse(dataset_id=dataset_id, version=session.version_number, success=success)
+        return UndoResponse(dataset_id=dataset_id, version=session.version_number, success=success,
+                            can_redo=session.can_redo)
+
+
+@router.post("/{dataset_id}/redo", response_model=UndoResponse)
+def redo_last_action(dataset_id: str):
+    """Re-applies the version most recently removed by Undo or Restore. Nothing is recomputed: the exact saved data returns."""
+    with dataset_lock(dataset_id):
+        session = _get_session(dataset_id)
+        try:
+            success = session.redo()
+        except DatasetResourceLimitError as exc:
+            raise HTTPException(status_code=413, detail=str(exc)) from exc
+        except StorageCapacityError as exc:
+            raise HTTPException(status_code=507, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        return UndoResponse(dataset_id=dataset_id, version=session.version_number, success=success,
+                            can_redo=session.can_redo)
 
 
 @router.get("/{dataset_id}/history", response_model=HistoryResponse)
@@ -142,4 +160,5 @@ async def get_history(dataset_id: str):
                      result_summary=entry.result_summary)
         for i, entry in enumerate(session.log)
     ]
-    return HistoryResponse(dataset_id=dataset_id, current_version=session.version_number, history=history)
+    return HistoryResponse(dataset_id=dataset_id, current_version=session.version_number, history=history,
+                           can_redo=session.can_redo, redo_count=len(session.redo_stack))

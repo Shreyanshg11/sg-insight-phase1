@@ -10,7 +10,7 @@ def configured_auth(monkeypatch, tmp_path):
     from app.core import persistence
 
     monkeypatch.setenv("SG_INSIGHT_AUTH_PASSWORD_HASH", hash_password("Correct-horse-battery-42!"))
-    monkeypatch.setenv("SG_INSIGHT_SESSION_SECRET", "test-signing-key-with-at-least-32-bytes")
+    monkeypatch.setenv("SG_INSIGHT_SESSION_SECRET", "test-only-session-secret-00000000000000000000000000000000")
     monkeypatch.delenv("SG_INSIGHT_COOKIE_SECURE", raising=False)
     monkeypatch.setattr(persistence, "DATA_DIR", tmp_path)
     monkeypatch.setattr(persistence, "DB_PATH", tmp_path / "sessions.db")
@@ -205,7 +205,7 @@ def test_two_accounts_isolate_dataset_reads_versions_mutations_models_copilot_an
         assert bob.delete(f"/api/dataset/{alice_id}").status_code == 404
         assert bob.post("/api/dataset/report", json={"dataset_id": alice_id}).status_code == 404
         assert bob.post("/api/dataset/ml/predict", json={"dataset_id": alice_id, "rows": [{"revenue": 1}]}).status_code == 404
-        assert bob.post("/api/copilot/message", json={"dataset_id": alice_id, "message": "Summarize this dataset"}).status_code == 404
+        assert bob.post("/api/dataset/copilot/message", json={"dataset_id": alice_id, "message": "Summarize this dataset"}).status_code == 404
         assert alice.get(f"/api/dataset/{alice_id}/profile").status_code == 200
 
         # Logout revokes the account's signed session immediately.

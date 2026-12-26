@@ -13,6 +13,7 @@ import sqlite3
 import time
 from getpass import getpass
 
+from app.core import audit
 from fastapi import APIRouter, HTTPException, Request, Response
 from pydantic import BaseModel, Field
 
@@ -73,9 +74,19 @@ def _verify_password(password: str) -> bool:
     return bool(encoded) and verify_password_hash(password, encoded)
 
 
+def _password_stamp(user_id: str) -> str:
+    if user_id == LEGACY_USER_ID:
+        value = os.getenv("SG_INSIGHT_AUTH_PASSWORD_HASH", "")
+    else:
+        from app.core import persistence
+        value = persistence.get_password_hash(user_id) or ""
+    return hashlib.sha256(value.encode()).hexdigest()[:16]
+
+
 def _make_session(user_id: str = LEGACY_USER_ID) -> str:
     expires = int(time.time()) + SESSION_TTL_SECONDS
-    session_id = secrets.token_urlsafe(24)
+    # The signed id carries a fingerprint of the current password hash, so a password change ends older sessions.
+    session_id = f"{secrets.token_urlsafe(24)}~{_password_stamp(user_id)}"
     payload = f"v2.{expires}.{user_id}.{session_id}"
     signature = hmac.new(_secret(), payload.encode(), hashlib.sha256).digest()
     return payload + "." + base64.urlsafe_b64encode(signature).decode().rstrip("=")
@@ -164,9 +175,10 @@ def authenticated_user_id(token: str | None) -> str | None:
     try:
         from app.core import persistence
         user = persistence.get_user_by_id(user_id)
+        current = bool(user and user["active"]) and claims[1].rpartition("~")[2] == _password_stamp(user_id)
     except (OSError, sqlite3.Error):
         return None
-    return user_id if user and user["active"] else None
+    return user_id if current else None
 
 
 def authenticated_username(token: str | None) -> str | None:
@@ -266,8 +278,10 @@ async def login(request: Request, body: LoginRequest, response: Response):
     except (OSError, sqlite3.Error):
         raise HTTPException(status_code=503, detail="Account storage is unavailable.")
     if result is None:
+        audit.record("login_failed")
         raise HTTPException(status_code=401, detail="Invalid username or password.")
     user_id, _username = result
+    audit.record("login", user_id)
     try:
         _cleanup_expired_revocations(int(time.time()))
     except (OSError, sqlite3.Error, RuntimeError):
@@ -288,6 +302,7 @@ async def logout(request: Request, response: Response):
             _revoke_session(session_id, expires, int(time.time()))
         except (OSError, sqlite3.Error, RuntimeError):
             raise HTTPException(status_code=503, detail="Session revocation storage is unavailable.")
+        audit.record("logout", claims[0])
     response.delete_cookie(COOKIE_NAME, httponly=True, secure=is_secure_cookie(), samesite="strict", path="/")
     return {"authenticated": False}
 

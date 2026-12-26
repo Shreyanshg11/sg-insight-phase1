@@ -100,13 +100,21 @@ def compute_distributions(df: pd.DataFrame, column: str) -> dict:
             return {"column": column, "kind": "numeric", "stats": {}, "bins": [],
                     "note": "No non-missing values to compute a distribution from."}
         counts, edges = np.histogram(s, bins=10)
-        bins = [{"label": f"{round(edges[i], 2)} - {round(edges[i+1], 2)}", "count": int(counts[i])}
+        # Two decimal places turned small but distinct bins into identical
+        # "0.0 - 0.0" labels. Use the shortest significant precision that
+        # keeps adjacent edges distinguishable, with a bounded fallback.
+        precision = 2
+        while precision < 12 and len({format(float(edge), f".{precision}g") for edge in edges}) < len(edges):
+            precision += 1
+        fmt_edge = lambda edge: format(float(edge), f".{precision}g")
+        fmt_stat = lambda value: float(format(float(value), ".6g"))
+        bins = [{"label": f"{fmt_edge(edges[i])} - {fmt_edge(edges[i+1])}", "count": int(counts[i])}
                 for i in range(len(counts))]
         stats = {
-            "mean": round(float(s.mean()), 3), "median": round(float(s.median()), 3),
-            "std": round(float(s.std()), 3) if len(s) > 1 else 0.0,
-            "min": round(float(s.min()), 3), "max": round(float(s.max()), 3),
-            "skew": round(float(s.skew()), 3) if len(s) > 2 else 0.0,
+            "mean": fmt_stat(s.mean()), "median": fmt_stat(s.median()),
+            "std": fmt_stat(s.std()) if len(s) > 1 else 0.0,
+            "min": fmt_stat(s.min()), "max": fmt_stat(s.max()),
+            "skew": fmt_stat(s.skew()) if len(s) > 2 else 0.0,
         }
         return {"column": column, "kind": "numeric", "stats": stats, "bins": bins, "note": ""}
 

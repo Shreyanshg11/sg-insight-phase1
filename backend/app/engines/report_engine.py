@@ -17,6 +17,7 @@ that didn't come from a real computation somewhere else in the app.
 content, only about how it's laid out.
 """
 import io
+import math
 from html import escape as html_escape
 from datetime import datetime, timezone
 from typing import Optional
@@ -133,21 +134,22 @@ def _deep_analysis(included_analyses: list[dict]) -> list[dict]:
     return out
 
 
-def _visualizations(session: DatasetSession, df: pd.DataFrame) -> list[dict]:
+def _visualizations(session: DatasetSession, df: pd.DataFrame) -> tuple[list[dict], list[dict]]:
     charts = []
+    errors = []
     for spec in session.pinned_charts:
         try:
             built = build_chart(df, spec["chart_type"], spec["columns"])
             explanation = explain_chart(df, spec["chart_type"], spec["columns"])
         except (ValueError, KeyError) as e:
-            charts.append({"title": spec["title"], "chart_type": spec["chart_type"], "error": str(e)})
+            errors.append({"title": spec["title"], "chart_type": spec["chart_type"], "error": str(e)})
             continue
         charts.append({
             "title": spec["title"], "chart_type": spec["chart_type"], "columns": spec["columns"],
             "explanation": explanation, "data": built["data"], "summary_stats": built["summary_stats"],
             "trend": built.get("trend"), "error": None,
         })
-    return charts
+    return charts, errors
 
 
 def _recommendations(df: pd.DataFrame, goal_keywords: list[str], included_analyses: list[dict]) -> dict:
@@ -233,7 +235,7 @@ def build_report_data(session: DatasetSession, included_analyses: list[dict] | N
     quality = compute_quality_score(df)
     health = compute_health_dashboard(df)
     profile = profile_dataset(session.dataset_id, df, session.investigation_goal, session.goal_keywords)
-    visualizations = _visualizations(session, df)
+    visualizations, visualization_errors = _visualizations(session, df)
 
     return {
         "generated_at": datetime.now(timezone.utc).isoformat(),
@@ -249,6 +251,7 @@ def build_report_data(session: DatasetSession, included_analyses: list[dict] | N
         "eda_findings": _eda_findings(df),
         "deep_analysis": _deep_analysis(included_analyses),
         "visualizations": visualizations,
+        "visualization_errors": visualization_errors,
         "recommendations": _recommendations(df, session.goal_keywords, included_analyses),
         "limitations": _limitations(included_analyses, quality),
         "appendix": _appendix(session),
@@ -372,8 +375,10 @@ def render_markdown(data: dict, section_order: list[str] | None = None) -> str:
         out = [f"## Visualizations ({len(data['visualizations'])})"]
         for chart in data["visualizations"]:
             out.append(f"### {chart['title']} ({chart['chart_type']})")
-            out.append(f"_Could not render: {chart['error']}_" if chart.get("error") else chart["explanation"])
+            out.append(chart["explanation"])
             out.append("")
+        for chart in data.get("visualization_errors", []):
+            out.append(f"_Pinned chart '{chart['title']}' ({chart['chart_type']}) was omitted: {chart['error']}._")
         return out
 
     def recommendations():
@@ -503,6 +508,7 @@ def _svg_scatter_plot(points: list[dict], col_a: str, col_b: str) -> str:
         f'fill="{"#a13a2f" if p["is_outlier"] else "#B8752E"}" fill-opacity="{0.85 if p["is_outlier"] else 0.5}"/>'
         for p in points
     )
+
     return (
         f'<svg viewBox="0 0 {width} {height}" style="width:100%;max-width:520px;background:#fff;'
         f'border:1px solid #ddd;border-radius:6px">'
@@ -513,6 +519,39 @@ def _svg_scatter_plot(points: list[dict], col_a: str, col_b: str) -> str:
         f'transform="rotate(-90 12 {height / 2:.0f})">{_svg_esc(col_b)}</text>'
         f'{circles}</svg>'
     )
+
+def _svg_pie_chart(slices: list[dict]) -> str:
+    """Small, self-contained HTML report chart built from verified counts."""
+    if not slices:
+        return "<p><em>No categories to plot.</em></p>"
+    colors = ["#B8752E", "#3F8F6D", "#A13A2F", "#6677AA", "#7B5EA7", "#3F91A0", "#C7943B", "#68717D"]
+    total = sum(max(0, int(item.get("count", 0))) for item in slices)
+    if total <= 0:
+        return "<p><em>No positive category counts to plot.</em></p>"
+    cx, cy, radius = 145, 145, 105
+    angle = -90.0
+    paths = []
+    for index, item in enumerate(slices):
+        count = max(0, int(item.get("count", 0)))
+        if not count:
+            continue
+        sweep = 360.0 * count / total
+        color = colors[index % len(colors)]
+        if sweep >= 359.999:
+            paths.append(f'<circle cx="{cx}" cy="{cy}" r="{radius}" fill="{color}"/>')
+        else:
+            end = angle + sweep
+            x1, y1 = cx + radius * math.cos(math.radians(angle)), cy + radius * math.sin(math.radians(angle))
+            x2, y2 = cx + radius * math.cos(math.radians(end)), cy + radius * math.sin(math.radians(end))
+            large = 1 if sweep > 180 else 0
+            paths.append(f'<path d="M {cx} {cy} L {x1:.3f} {y1:.3f} A {radius} {radius} 0 {large} 1 {x2:.3f} {y2:.3f} Z" fill="{color}"/>')
+        angle += sweep
+    legend = "".join(
+        f'<text x="310" y="{42 + index * 28}" font-size="12" fill="#444">'
+        f'<tspan fill="{colors[index % len(colors)]}">■</tspan> {_svg_esc(item["label"])}: {int(item["count"])} ({float(item["pct"]):.2f}%)</text>'
+        for index, item in enumerate(slices)
+    )
+    return f'<svg role="img" aria-label="Category share pie chart" viewBox="0 0 600 300" style="width:100%;max-width:600px;background:#fff">{"".join(paths)}{legend}</svg>'
 
 
 def _svg_box_plot(groups: list[dict]) -> str:
@@ -599,6 +638,8 @@ def _html_chart(chart: dict) -> str:
         body += _svg_scatter_plot(data["points"], col_a, col_b)
         body += f"<p class=\"meta\">Correlation: {chart['summary_stats'].get('correlation')} " \
                 f"(n={chart['summary_stats'].get('n')})</p>"
+    elif ctype == "pie_chart":
+        body += _svg_pie_chart(data["slices"])
     elif ctype == "heatmap":
         body += _svg_heatmap(data["columns"], data["matrix"])
     return body
@@ -697,7 +738,8 @@ def render_html(data: dict, section_order: list[str] | None = None) -> str:
 
     def visualizations():
         charts_html = "".join(f"<h3>{c['title']} ({c['chart_type']})</h3>{_html_chart(c)}" for c in data["visualizations"])
-        return f"<h2>Visualizations ({len(data['visualizations'])})</h2>\n{charts_html}"
+        errors_html = "".join(f"<p><em>Pinned chart '{html_escape(c['title'], quote=True)}' ({html_escape(c['chart_type'], quote=True)}) was omitted: {html_escape(c['error'], quote=True)}.</em></p>" for c in data.get("visualization_errors", []))
+        return f"<h2>Visualizations ({len(data['visualizations'])})</h2>\n{charts_html}{errors_html}"
 
     def recommendations():
         rec = data["recommendations"]
@@ -795,6 +837,18 @@ def _scatter_plot_png(points: list[dict], col_a: str, col_b: str) -> bytes:
     ax.set_xlabel(col_a, fontsize=8, color=_CHART_TEXT)
     ax.set_ylabel(col_b, fontsize=8, color=_CHART_TEXT)
     ax.grid(color=_CHART_GRID, linewidth=0.5, alpha=0.6)
+    return _figure_to_png_bytes(fig)
+
+
+def _pie_chart_png(slices: list[dict]) -> bytes:
+    import matplotlib.pyplot as plt
+    fig, ax = _chart_figure(width_in=5.5, height_in=3.6)
+    values = [max(0, int(item.get("count", 0))) for item in slices]
+    labels = [str(item.get("label", "")) for item in slices]
+    ax.pie(values, labels=labels, autopct=lambda pct: f"{pct:.1f}%" if pct > 0 else "",
+           startangle=90, colors=[_CHART_AMBER, _CHART_GREEN, _CHART_RED, "#6677AA", "#7B5EA7", "#3F91A0", "#C7943B", "#68717D"][:len(values)],
+           wedgeprops={"edgecolor": "white", "linewidth": 1})
+    ax.set_aspect("equal")
     return _figure_to_png_bytes(fig)
 
 
@@ -1007,9 +1061,16 @@ def render_pdf(data: dict, section_order: list[str] | None = None) -> bytes:
                     if cdata["points"]:
                         out.append(image_flowable(_scatter_plot_png(cdata["points"], col_a, col_b)))
                     out.append(Paragraph(f"Correlation: {stats_.get('correlation')} (n={stats_.get('n')})", meta))
+                elif ctype == "pie_chart":
+                    if cdata["slices"]:
+                        out.append(image_flowable(_pie_chart_png(cdata["slices"])))
+                    else:
+                        out.append(Paragraph("<i>No categories to plot.</i>", body))
             except Exception as e:
                 out.append(Paragraph(f"<i>(chart rendering skipped: {_pdf_esc(e)})</i>", meta))
             out.append(Spacer(1, 6))
+        for chart in data.get("visualization_errors", []):
+            out.append(Paragraph(f"Pinned chart '{_pdf_esc(chart['title'])}' ({_pdf_esc(chart['chart_type'])}) was omitted: {_pdf_esc(chart['error'])}.", meta))
         return out
 
     def recommendations():

@@ -42,14 +42,23 @@ def create_backup(destination: Path) -> Path:
         files = {"sessions.db": _sha256(db_copy)}
         db = sqlite3.connect(db_copy)
         try:
-            dataset_rows = db.execute("SELECT dataset_id, version_count FROM sessions").fetchall()
+            dataset_rows = db.execute("SELECT dataset_id, version_count, history_extra FROM sessions").fetchall()
         finally:
             db.close()
-        for dataset_id, version_count in dataset_rows:
+        for dataset_id, version_count, history_extra in dataset_rows:
             persistence._validated_dataset_id(dataset_id)
-            for version in range(1, int(version_count) + 1):
-                source_file = persistence._version_path(dataset_id, version)
-                rel = f"versions/{dataset_id}/v{version}.pkl"
+            names = [f"v{version}.pkl" for version in range(1, int(version_count) + 1)]
+            try:
+                extra = json.loads(history_extra) if history_extra else {}
+            except ValueError:
+                extra = {}
+            aside = list(extra.get("redo", []))
+            for branch in extra.get("archived", []):
+                aside.extend(branch.get("entries", []))
+            names += [e["file"] for e in aside if isinstance(e, dict) and isinstance(e.get("file"), str)]
+            for name in names:
+                source_file = persistence._version_path(dataset_id, int(name[1:-4])) if name.startswith("v") else persistence._aside_path(dataset_id, name)
+                rel = f"versions/{dataset_id}/{name}"
                 staged = stage / rel
                 staged.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(source_file, staged)
@@ -102,7 +111,7 @@ def restore_backup(archive_path: Path, target_dir: Path) -> Path:
                     raise ValueError("Backup manifest references a missing file.")
                 safe_rel = PurePosixPath(rel)
                 if safe_rel.is_absolute() or ".." in safe_rel.parts or not safe_rel.parts or not (
-                    rel == "sessions.db" or re.fullmatch(r"versions/[0-9a-f-]{36}/v[1-9][0-9]*\.pkl", rel)
+                    rel == "sessions.db" or re.fullmatch(r"versions/[0-9a-f-]{36}/(?:v[1-9][0-9]*|(?:redo|arch)-[0-9a-f]{32})\.pkl", rel)
                 ):
                     raise ValueError("Backup manifest contains an unsafe path.")
                 path = target_dir.joinpath(*safe_rel.parts)

@@ -1,7 +1,7 @@
 import { useEffect, useState, useCallback } from "react";
 import {
   getProfile, getQuality, applyAction, undoAction, getHistory, getWarnings, getHealth,
-  compareMethods, getVersions, compareVersions, restoreVersion, dismissRecommendation, restoreRecommendation,
+  compareMethods, redoAction, getVersions, compareVersions, restoreVersion, dismissRecommendation, restoreRecommendation,
 } from "../api/client";
 import { canApply, emptyStateKind, recommendationCounts, setRecommendationStatus, splitByStatus } from "../lib/recommendationState";
 import DismissedRecommendations from "../components/DismissedRecommendations";
@@ -55,7 +55,8 @@ function sortRecs(recs, sortBy) {
   return recs; // "goal" — already sorted goal-relevant-first by the backend
 }
 
-export default function WorkbenchPage({ dataset }) {
+export default function WorkbenchPage({ dataset, onSwitchDataset }) {
+  const [actionError, setActionError] = useState(null);
   const [profile, setProfile] = useState(null);
   const [quality, setQuality] = useState(null);
   const [history, setHistory] = useState(null);
@@ -166,9 +167,23 @@ export default function WorkbenchPage({ dataset }) {
   };
   const handleDismissRec = (rec) => changeRecStatus(rec, "dismissed", dismissRecommendation);
   const handleRestoreRec = (rec) => changeRecStatus(rec, "open", restoreRecommendation);
-  const handleRestore = async (versionNumber) => { await restoreVersion(dataset.dataset_id, versionNumber); await refresh(); };
+  // History actions surface failures instead of swallowing them (a rejected promise here used to look like a dead button).
+  const runHistoryAction = async (fn) => {
+    setActionError(null);
+    try {
+      const result = await fn();
+      if (result && result.success === false) setActionError("Nothing to change: already at the end of the history.");
+    } catch (e) {
+      setActionError(e.message || "That action failed.");
+    }
+    await refresh();
+  };
+  const handleRestore = (versionNumber) => runHistoryAction(() => restoreVersion(dataset.dataset_id, versionNumber));
   const handleCompareVersions = (a, b) => compareVersions(dataset.dataset_id, a, b);
-  const handleUndo = async () => { await undoAction(dataset.dataset_id); await refresh(); };
+  const handleUndo = () => runHistoryAction(() => undoAction(dataset.dataset_id));
+  const handleRedo = () => runHistoryAction(() => redoAction(dataset.dataset_id));
+  // Every analysis tab is keyed by the version's identity so it reloads after undo/redo/restore instead of showing stale data.
+  const versionKey = `${versions?.current_version ?? 1}-${versions?.redo_count ?? 0}-${history?.history?.length ?? 0}`;
 
   if (loading && !profile) {
     return (
@@ -273,22 +288,22 @@ export default function WorkbenchPage({ dataset }) {
       return <FeatureEngineeringCenter datasetId={dataset.dataset_id} onDatasetChanged={refresh} />;
     }
     if (activeStage === "eda") {
-      return <EDAWorkspace datasetId={dataset.dataset_id} />;
+      return <EDAWorkspace key={versionKey} datasetId={dataset.dataset_id} />;
     }
     if (activeStage === "analysis") {
-      return <AnalysisWorkspace datasetId={dataset.dataset_id} investigationGoal={goal} onAnalysisCompleted={handleAnalysisCompleted} />;
+      return <AnalysisWorkspace key={versionKey} datasetId={dataset.dataset_id} investigationGoal={goal} onAnalysisCompleted={handleAnalysisCompleted} />;
     }
     if (activeStage === "machine_learning") {
-      return <MLWorkspace datasetId={dataset.dataset_id} onModelCompleted={handleAnalysisCompleted} />;
+      return <MLWorkspace key={versionKey} datasetId={dataset.dataset_id} onModelCompleted={handleAnalysisCompleted} />;
     }
     if (activeStage === "visualization") {
-      return <VisualizationWorkspace datasetId={dataset.dataset_id} />;
+      return <VisualizationWorkspace key={versionKey} datasetId={dataset.dataset_id} />;
     }
     if (activeStage === "dashboard") {
-      return <DashboardWorkspace datasetId={dataset.dataset_id} />;
+      return <DashboardWorkspace key={versionKey} datasetId={dataset.dataset_id} />;
     }
     if (activeStage === "report") {
-      return <ReportWorkspace datasetId={dataset.dataset_id} completedAnalyses={completedAnalyses} />;
+      return <ReportWorkspace key={versionKey} datasetId={dataset.dataset_id} completedAnalyses={completedAnalyses} />;
     }
     return <ComingSoonPanel stageKey={activeStage} label={STAGE_LABELS[activeStage]} />;
   };
@@ -304,6 +319,10 @@ export default function WorkbenchPage({ dataset }) {
         goal={goal}
         onUndo={handleUndo}
         canUndo={!!history && history.current_version > 1}
+        onRedo={handleRedo}
+        canRedo={!!versions?.can_redo}
+        onSwitchDataset={onSwitchDataset}
+        actionError={actionError}
         onToggleNav={() => setMobileNavOpen((v) => !v)}
         onToggleAside={() => setMobileAsideOpen((v) => !v)}
       />

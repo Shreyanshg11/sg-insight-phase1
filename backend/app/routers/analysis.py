@@ -102,12 +102,13 @@ async def dataset_intelligence_endpoint(request: Request, dataset_id: str):
     This endpoint is read-only. It does not modify the dataset or its history.
     """
     session = _get_session(dataset_id)
+    active_df = session.current
 
     try:
-        profile = profile_dataset(session.current)
+        profile = profile_dataset(active_df)
         from app.engines.business_insight_engine import build_business_insights
 
-        business_insights = build_business_insights(session.current)
+        business_insights = build_business_insights(active_df)
         insight = await generate_dataset_intelligence(
             profile,
             session.investigation_goal,
@@ -117,6 +118,9 @@ async def dataset_intelligence_endpoint(request: Request, dataset_id: str):
         raise HTTPException(status_code=400, detail=str(exc))
     except RuntimeError as exc:
         raise HTTPException(status_code=503, detail=str(exc))
+
+    if session.current is not active_df:
+        raise HTTPException(status_code=409, detail="The active dataset changed while Dataset Intelligence was responding. Run it again for current-version findings.")
 
     return DatasetIntelligenceResponse(
         dataset_id=dataset_id,

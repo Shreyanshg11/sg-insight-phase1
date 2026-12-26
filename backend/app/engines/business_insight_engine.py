@@ -23,6 +23,11 @@ def _safe_float(value):
 def _numeric_insights(df):
     result = {}
     for column in df.select_dtypes(include="number").columns:
+        # Encoded category codes are labels, not measured quantities. Their
+        # original categorical source remains in the frame and is summarized
+        # with its original values below.
+        if str(column).endswith("_encoded") and str(column)[:-8] in df.columns:
+            continue
         series = pd.to_numeric(df[column], errors="coerce").dropna()
         series = series[np.isfinite(series)]
         if series.empty:
@@ -104,6 +109,7 @@ def _category_numeric_comparisons(df, max_pairs=20):
         column
         for column in df.select_dtypes(include="number").columns
         if not _is_identifier_column(column)
+        and not (str(column).endswith("_encoded") and str(column)[:-8] in df.columns)
     ]
     categorical_columns = list(
         df.select_dtypes(include=["object", "category", "string", "bool"]).columns
@@ -119,7 +125,10 @@ def _category_numeric_comparisons(df, max_pairs=20):
             if pair.empty:
                 continue
 
-            minimum_group_size = max(5, math.ceil(len(pair) * 0.01))
+            # These are descriptive summaries, not inferential tests. Requiring
+            # five rows silently erased every comparison in small datasets.
+            # Keep all observed groups and expose their actual counts instead.
+            minimum_group_size = max(1, math.ceil(len(pair) * 0.01))
             grouped = pair.groupby(category_column)[numeric_column].agg(
                 ["count", "mean", "median"]
             )
@@ -144,7 +153,8 @@ def _category_numeric_comparisons(df, max_pairs=20):
                     for index, row in grouped.iterrows()
                 ],
                 "interpretation_limit": (
-                    "Descriptive group differences only; not causal evidence."
+                    "Descriptive group differences only; not causal evidence. "
+                    "Small groups are hypotheses for review, not established business facts."
                 ),
             })
 

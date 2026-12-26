@@ -10,3 +10,16 @@ backend/data/
 .pytest_cache/
 *.zip
 .DS_Store
+
+# Local secrets and environment backups
+.env
+.env.*
+!.env.example
+
+# Temporary development backups
+*.backup-*
+copilot-pre-grouped-backup/
+
+# Temporary development backups
+*.backup-*
+copilot-pre-grouped-backup/

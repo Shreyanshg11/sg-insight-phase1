@@ -19,7 +19,7 @@ from app.core.session_store import store
 from app.main import app
 
 PASSWORD = "Correct-horse-battery-42!"
-SECRET = "test-signing-key-with-at-least-32-bytes"
+SECRET = "test-only-secret-00000000000000000000000000000000"
 BACKEND = Path(__file__).resolve().parents[1]
 
 

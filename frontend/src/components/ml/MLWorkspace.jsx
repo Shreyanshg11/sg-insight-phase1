@@ -160,7 +160,7 @@ export default function MLWorkspace({ datasetId, onModelCompleted }) {
               </label>)}
             </div> : <p className="mt-1 text-xs text-ink-600">No other suitable feature columns were detected.</p>}
           </fieldset>
-          {recommendation.notes.map((note) => <p key={note} className="text-[11px] text-ink-600">{note}</p>)}
+          {recommendation.notes.filter((note) => !note.startsWith("Target '") || note.startsWith(`Target '${target}'`)).map((note) => <p key={note} className="text-[11px] text-ink-600">{note}</p>)}
           <button onClick={handleTrain} disabled={training || !target || !selectedFeatures.length}
             className="rounded border border-signal-amber/50 bg-signal-amber/10 px-4 py-2 font-mono text-xs text-signal-amber hover:bg-signal-amber/20 disabled:opacity-50">
             {training ? "Training and evaluating…" : "Train and evaluate"}

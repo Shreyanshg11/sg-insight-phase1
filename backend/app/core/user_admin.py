@@ -6,6 +6,7 @@ No public registration route is provided. Run from ``backend/`` with the same
 import argparse
 from getpass import getpass
 
+from app.core import audit
 from app.core import persistence
 from app.core.auth import hash_password
 
@@ -21,6 +22,10 @@ def main() -> int:
     assign.add_argument("username")
     assign.add_argument("--confirm-backup", action="store_true", required=True,
                          help="Confirm a verified backup exists before changing the owner mapping.")
+    for name in ("set-password", "disable-user", "enable-user"):
+        sub.add_parser(name).add_argument("username")
+    sub.add_parser("list-users")
+    sub.add_parser("audit-log")
     args = parser.parse_args()
 
     persistence.init_db()
@@ -31,6 +36,27 @@ def main() -> int:
             raise SystemExit("Passwords must match and contain at least 12 characters.")
         account = persistence.create_user(args.username, hash_password(password))
         print(f"Provisioned account {account['username']} ({account['user_id']}).")
+        return 0
+    if args.command == "list-users":
+        for row in persistence.list_users():
+            print(row["username"], row["user_id"], "active" if row["active"] else "disabled")
+        return 0
+    if args.command == "audit-log":
+        for row in audit.recent():
+            print(row["at"], row["event"], row["user_id"], row["target"])
+        return 0
+    if args.command in ("set-password", "disable-user", "enable-user"):
+        if args.command == "set-password":
+            password = getpass("New password (12+ characters): ")
+            if len(password) < 12 or password != getpass("Confirm password: "):
+                raise SystemExit("Passwords must match and contain at least 12 characters.")
+            user_id = persistence.set_user_password(args.username, hash_password(password))
+        else:
+            user_id = persistence.set_user_active(args.username, args.command == "enable-user")
+        if not user_id:
+            raise SystemExit("No such account.")
+        audit.record(args.command, user_id)
+        print("Done.")
         return 0
     if args.command == "list-unowned":
         for dataset_id in persistence.list_unowned_sessions():

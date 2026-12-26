@@ -49,6 +49,27 @@ def generate_warnings(df: pd.DataFrame, target_candidates: Optional[List[str]] =
                    "as a rough stability floor.",
         ))
 
+    # Category labels that differ only by casing or spacing. Reported, never merged: original labels stay as they are.
+    for col in df.columns:
+        if pd.api.types.is_numeric_dtype(df[col]) or pd.api.types.is_datetime64_any_dtype(df[col]):
+            continue
+        groups: dict = {}
+        for label in df[col].dropna().unique()[:2000]:
+            if isinstance(label, str):
+                groups.setdefault(" ".join(label.split()).casefold(), []).append(label)
+        clashes = [sorted(v) for v in groups.values() if len(v) > 1]
+        if clashes:
+            examples = "; ".join(" / ".join(repr(x) for x in v) for v in clashes[:3])
+            warnings.append(TrustWarning(
+                id=str(uuid.uuid4()),
+                severity="warning",
+                title="Inconsistent category labels",
+                description=f"Column '{col}' has labels that differ only by casing or spacing: {examples}. "
+                            "They are counted as separate categories until you normalize them.",
+                reason=f"{len(clashes)} group(s) of labels match after ignoring case and extra spaces.",
+                affected_columns=[str(col)],
+            ))
+
     # High overall missingness
     total_cells = n_rows * len(df.columns) if n_rows and len(df.columns) else 1
     missing_pct = (df.isna().sum().sum() / total_cells) * 100

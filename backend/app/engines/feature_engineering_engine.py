@@ -429,7 +429,8 @@ def generate_feature_recommendations(df: pd.DataFrame, goal_keywords: list[str] 
             confidence=confidence,
             preview={"before_sample": series.head(5).tolist(), "after_sample": preview_after,
                      "rows_affected": len(series),
-                     "new_columns": [new_col] if action == "label_encode" else None,
+                     "new_columns": ([new_col] if action == "label_encode" else
+                                     pd.get_dummies(df[col], prefix=col).columns.tolist()),
                      "estimated_impact": (
                          f"Adds {cardinality} one-hot column(s) prefixed '{col}_'." if action == "one_hot_encode"
                          else f"Adds '{new_col}' with integer codes 0-{cardinality-1}."
@@ -478,7 +479,13 @@ def generate_feature_recommendations(df: pd.DataFrame, goal_keywords: list[str] 
         ))
 
     recs.sort(key=lambda r: not r.goal_relevant)
-    return recs
+    # Recommendations are derived from the active schema. If an earlier
+    # version already created any output column, do not offer that action
+    # again (or ask the user to create a duplicate column).
+    existing = set(map(str, df.columns))
+    return [rec for rec in recs
+            if not any(str(name) in existing
+                       for name in (rec.preview.get("new_columns") or [rec.new_column_name]))]
 
 
 # ---------------------------------------------------------------------------
@@ -493,10 +500,17 @@ def apply_feature_action(df: pd.DataFrame, category: str, action: str, columns: 
     out = df.copy()
     preview: dict = {}
 
+    def ensure_new_names(names):
+        conflicts = [name for name in names if name in out.columns]
+        if conflicts:
+            raise ValueError(f"Feature output column(s) already exist: {', '.join(map(str, conflicts))}.")
+
     if category == "date_features" and action == "extract_date_parts":
         col = columns[0]
         parsed = pd.to_datetime(out[col], errors="coerce")
         parts = params.get("parts") or ["year", "month", "day", "dayofweek", "is_weekend"]
+        planned = [f"{col}_{part}" for part in parts if part in {"year", "month", "day", "dayofweek", "is_weekend"}]
+        ensure_new_names(planned)
         new_cols = []
         if "year" in parts:
             out[f"{col}_year"] = parsed.dt.year
@@ -518,6 +532,7 @@ def apply_feature_action(df: pd.DataFrame, category: str, action: str, columns: 
     elif category == "ratio" and action == "create_ratio":
         num_col, den_col = columns[0], columns[1]
         new_col = new_column_name or f"{num_col}_per_{den_col}"
+        ensure_new_names([new_col])
         out[new_col] = out[num_col] / out[den_col].replace(0, np.nan)
         preview = {"new_columns": [new_col],
                    "undefined_rows": int((out[den_col] == 0).sum())}
@@ -525,6 +540,7 @@ def apply_feature_action(df: pd.DataFrame, category: str, action: str, columns: 
     elif category == "bucketing" and action == "quartile_bucket":
         col = columns[0]
         new_col = new_column_name or f"{col}_bucket"
+        ensure_new_names([new_col])
         try:
             out[new_col] = pd.qcut(out[col], 4, labels=["Q1", "Q2", "Q3", "Q4"], duplicates="drop")
         except ValueError as e:
@@ -534,6 +550,7 @@ def apply_feature_action(df: pd.DataFrame, category: str, action: str, columns: 
     elif category == "scaling_normalization":
         col = columns[0]
         new_col = new_column_name or f"{col}_scaled"
+        ensure_new_names([new_col])
         series = out[col]
         if action == "min_max_scale":
             lo, hi = series.min(), series.max()
@@ -552,11 +569,15 @@ def apply_feature_action(df: pd.DataFrame, category: str, action: str, columns: 
         col = columns[0]
         if action == "one_hot_encode":
             dummies = pd.get_dummies(out[col], prefix=col)
-            new_cols = dummies.columns.tolist()
+            new_cols = [name for name in dummies.columns if name not in out.columns]
+            dummies = dummies.loc[:, new_cols]
+            if not new_cols:
+                raise ValueError(f"One-hot columns for '{col}' already exist.")
             out = pd.concat([out, dummies], axis=1)
             preview = {"new_columns": new_cols}
         elif action == "label_encode":
             new_col = new_column_name or f"{col}_encoded"
+            ensure_new_names([new_col])
             out[new_col] = out[col].astype("category").cat.codes
             preview = {"new_columns": [new_col],
                        "category_map": dict(enumerate(out[col].astype("category").cat.categories.tolist()))}
@@ -566,6 +587,7 @@ def apply_feature_action(df: pd.DataFrame, category: str, action: str, columns: 
     elif category == "log_transform" and action == "log1p_transform":
         col = columns[0]
         new_col = new_column_name or f"{col}_log"
+        ensure_new_names([new_col])
         if (out[col] < 0).any():
             raise ValueError(f"'{col}' contains negative values - log1p is undefined there.")
         out[new_col] = np.log1p(out[col])

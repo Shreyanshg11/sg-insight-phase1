@@ -174,6 +174,7 @@ class UndoResponse(BaseModel):
     dataset_id: str
     version: int
     success: bool
+    can_redo: bool = False
 
 
 class HistoryEntry(BaseModel):
@@ -192,6 +193,8 @@ class HistoryResponse(BaseModel):
     dataset_id: str
     current_version: int
     history: List[HistoryEntry]
+    can_redo: bool = False
+    redo_count: int = 0
 
 
 # ---------- Compare Methods (#6) ----------
@@ -230,6 +233,9 @@ class VersionListResponse(BaseModel):
     dataset_id: str
     current_version: int
     versions: List[VersionSummary]
+    can_redo: bool = False
+    redo_count: int = 0
+    archived_branches: List[Dict[str, Any]] = []
 
 
 class ColumnChange(BaseModel):
@@ -252,12 +258,31 @@ class VersionCompareResponse(BaseModel):
     column_changes: List[ColumnChange]
     compared_rows: int
     note: str
+    alignment: str = "positional"
+    key_column: Optional[str] = None
+    rows_only_in_a: Optional[int] = None
+    rows_only_in_b: Optional[int] = None
 
 
 class RestoreVersionResponse(BaseModel):
     dataset_id: str
     current_version: int
     success: bool
+    can_redo: bool = False
+
+
+class SessionListItem(BaseModel):
+    dataset_id: str
+    filename: str
+    investigation_goal: Optional[str] = None
+    version_count: int
+    pinned_chart_count: int
+    created_at: str
+    last_used_at: str
+
+
+class SessionListResponse(BaseModel):
+    sessions: List[SessionListItem]
 
 
 # ---------- Feature Engineering Center (#12) ----------

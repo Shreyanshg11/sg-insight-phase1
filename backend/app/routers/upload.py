@@ -1,5 +1,6 @@
 import io
 import csv
+import hashlib
 import os
 import re
 import zipfile
@@ -8,9 +9,11 @@ from fastapi import APIRouter, UploadFile, File, Form, HTTPException, Request
 import pandas as pd
 
 from app.core.session_store import store, DatasetCapacityError, DatasetResourceLimitError
+from app.core import persistence
 from app.core.persistence import StorageCapacityError
+from app.core.request_identity import current_owner_id
 from app.core.rate_limit import limiter
-from app.models.schemas import UploadResponse
+from app.models.schemas import UploadResponse, SessionListResponse
 
 router = APIRouter(prefix="/api/dataset", tags=["upload"])
 
@@ -87,6 +90,7 @@ async def upload_dataset(
     request: Request,
     file: UploadFile = File(...),
     investigation_goal: str | None = Form(None),
+    allow_duplicate: bool = Form(True),
 ):
     max_bytes = MAX_FILE_MB * 1024 * 1024
     contents = bytearray()
@@ -133,6 +137,13 @@ async def upload_dataset(
     if investigation_goal and len(investigation_goal) > 2000:
         raise HTTPException(status_code=422, detail="Investigation goal must be 2,000 characters or fewer.")
 
+    # Byte-identical re-upload: offer the existing workspace instead of silently making a second one.
+    digest = hashlib.sha256(contents).hexdigest()
+    existing = None if allow_duplicate else persistence.find_by_content_hash(current_owner_id(), digest)
+    if existing:
+        raise HTTPException(status_code=409, detail={"code": "duplicate_dataset", "dataset_id": existing,
+                                                     "message": "You already uploaded this exact file."})
+
     try:
         file_buffer = io.BytesIO(contents)
 
@@ -173,11 +184,33 @@ async def upload_dataset(
     except DatasetResourceLimitError as exc:
         raise HTTPException(status_code=413, detail=str(exc)) from exc
 
+    persistence.set_content_hash(session.dataset_id, current_owner_id(), digest)
+
     return UploadResponse(
         dataset_id=session.dataset_id,
         filename=filename,
         rows=len(df),
         columns=len(df.columns),
         version=session.version_number,
+        investigation_goal=session.investigation_goal,
+    )
+
+
+@router.get("/sessions", response_model=SessionListResponse)
+async def list_dataset_sessions():
+    """The caller's own datasets, most recently used first (metadata only; owner-isolated). Lets the UI reopen an
+    existing session after a refresh instead of forcing a re-upload that would create a duplicate."""
+    return SessionListResponse(sessions=persistence.list_sessions(current_owner_id()))
+
+
+@router.get("/{dataset_id}/info", response_model=UploadResponse)
+async def dataset_info(dataset_id: str):
+    """Everything the UI needs to reopen a dataset session by id. 404 for unknown ids and for other owners' datasets."""
+    session = store.get(dataset_id)
+    if session is None:
+        raise HTTPException(status_code=404, detail="Dataset not found.")
+    return UploadResponse(
+        dataset_id=session.dataset_id, filename=session.filename, rows=len(session.current),
+        columns=len(session.current.columns), version=session.version_number,
         investigation_goal=session.investigation_goal,
     )

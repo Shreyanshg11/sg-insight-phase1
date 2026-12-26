@@ -17,7 +17,7 @@ ROOT = Path(__file__).resolve().parents[2]
 BACKEND = ROOT / "backend"
 NGINX_IP = "172.28.0.10"
 PASSWORD = "Correct-horse-battery-42!"
-SECRET = "test-signing-key-with-at-least-32-bytes"
+SECRET = "test-only-secret-00000000000000000000000000000000"
 
 
 def _req(peer, headers=None):

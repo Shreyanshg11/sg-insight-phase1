@@ -3,6 +3,7 @@ import { sendCopilotMessage, confirmCopilotAction, dismissCopilotAction } from "
 import ConfidenceMeter from "../ConfidenceMeter";
 import LoadingState from "../ui/LoadingState";
 import ErrorState from "../ui/ErrorState";
+import MarkdownMessage from "./MarkdownMessage";
 
 const STEP_LABELS = {
   duplicate_manager: "Duplicate Manager",
@@ -278,7 +279,7 @@ export default function CopilotPanel({ datasetId, onActionApplied }) {
   };
 
   return (
-    <div className="flex h-full flex-col rounded-lg border border-graphite-border bg-graphite-800">
+    <div className="flex h-full min-w-0 flex-col rounded-lg border border-graphite-border bg-graphite-800">
       <div className="border-b border-graphite-border px-3 py-2">
         <p className="font-mono text-[11px] uppercase tracking-wider text-signal-amber">
           Copilot
@@ -293,13 +294,13 @@ export default function CopilotPanel({ datasetId, onActionApplied }) {
         {messages.map((m, i) => (
           <div key={i}>
             <div
-              className={`rounded-lg px-3 py-2 text-xs ${
+              className={`min-w-0 rounded-lg px-3 py-2 text-xs ${
                 m.role === "user"
                   ? "ml-4 bg-graphite-700 text-ink-100"
                   : "mr-1 bg-graphite-900 text-ink-300"
               }`}
             >
-              {m.content}
+              {m.role === "user" ? m.content : <MarkdownMessage content={m.content} />}
               {m.unverifiedFigures?.length > 0 && (
                 <p className="mt-1 font-mono text-[10px] text-signal-red">
                   ⚠ unverified: {m.unverifiedFigures.map((f) => f.figure).join(", ")}

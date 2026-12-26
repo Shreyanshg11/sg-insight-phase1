@@ -68,18 +68,19 @@ const api = (p, init) => page.evaluate(async (u, init) => { const r = await fetc
 
   await step("EDA tab renders", async () => { await clickText("button", /^EDA$/); await waitText(/distribution|correlation|overview|numeric/i); if ((await text()).includes("Something went wrong")) throw new Error("error boundary"); });
 
-  await step("visualization: recommended charts render and the pie builder lists only <=8-category columns", async () => {
-    await clickText("button", /^Visualization$/); await waitText(/Create a pie chart/i);
-    const opts = await page.$$eval("#pie-column option", (o) => o.map((x) => x.value));
+  await step("visualization: recommended charts render and the pie option of the chart builder lists only <=8-category columns", async () => {
+    await clickText("button", /^Visualization$/); await waitText(/Create a chart/i);
+    await page.select("#chart-type", "pie_chart"); await page.waitForSelector("#chart-col-0");
+    const opts = await page.$$eval("#chart-col-0 option", (o) => o.map((x) => x.value));
     if (!opts.includes("seg") || !opts.includes("label") || opts.includes("uid")) throw new Error("options: " + opts);
     return "options=" + opts.join(",");
   });
   await step("pie chart: create, render slices, explain, pin", async () => {
-    await page.select("#pie-column", "seg"); await clickText("button", /Create pie chart/);
-    await page.waitForSelector("[data-testid=pie-result] svg circle", { timeout: 10000 });
-    const n = await page.$$eval("[data-testid=pie-result] svg circle", (c) => c.length); if (n !== 3) throw new Error("slices " + n);
-    await clickText("[data-testid=pie-result] button", /Explain this chart/); await waitText(/donut chart shows/i);
-    await clickText("[data-testid=pie-result] button", /Pin to Dashboard/); await waitText(/Pinned/);
+    await page.select("#chart-type", "pie_chart"); await page.waitForSelector("#chart-col-0"); await page.select("#chart-col-0", "seg"); await clickText("button", /Create chart/);
+    await page.waitForSelector("[data-testid=chart-result] svg circle", { timeout: 10000 });
+    const n = await page.$$eval("[data-testid=chart-result] svg circle", (c) => c.length); if (n !== 3) throw new Error("slices " + n);
+    await clickText("[data-testid=chart-result] button", /Explain this chart/); await waitText(/donut chart shows/i);
+    await clickText("[data-testid=chart-result] button", /Pin to Dashboard/); await waitText(/Pinned/);
     return "3 slices";
   });
   await step("dashboard shows the pinned pie chart", async () => { await clickText("button", /^Dashboard$/); await page.waitForSelector("svg circle", { timeout: 10000 }); });
@@ -133,10 +134,10 @@ const api = (p, init) => page.evaluate(async (u, init) => { const r = await fetc
   const svgStrokes = () => page.evaluate(() => [...document.querySelectorAll("main svg line, main svg rect, main svg circle, svg line")].map((e) => getComputedStyle(e).stroke));
   let t0, snap0;
   await step("theme: first visit follows the OS; toggle switches theme and recolours charts", async () => {
-    await clickText("button", /^Visualization$/); await waitText(/Create a pie chart/i);
-    await page.select("#pie-column", "seg"); await clickText("button", /Create pie chart/); await page.waitForSelector("[data-testid=pie-result] svg circle");
+    await clickText("button", /^Visualization$/); await waitText(/Create a chart/i);
+    await page.select("#chart-type", "pie_chart"); await page.waitForSelector("#chart-col-0"); await page.select("#chart-col-0", "seg"); await clickText("button", /Create chart/); await page.waitForSelector("[data-testid=chart-result] svg circle");
     t0 = await themeAttr();
-    const pie = () => page.$eval("[data-testid=pie-result] svg circle", (c) => getComputedStyle(c).stroke);
+    const pie = () => page.$eval("[data-testid=chart-result] svg circle", (c) => getComputedStyle(c).stroke);
     const bg = () => page.evaluate(() => getComputedStyle(document.body).backgroundColor);
     snap0 = { pie: await pie(), bg: await bg(), strokes: await svgStrokes() }; await shot(`theme-${t0}`);
     await toggle(); const t1 = await themeAttr(); if (t1 === t0) throw new Error("theme did not change: " + t1);
