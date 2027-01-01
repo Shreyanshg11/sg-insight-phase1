@@ -30,8 +30,13 @@ def test_example_report_response_has_security_headers(tmp_path, monkeypatch):
     response = asyncio.run(samples.example_report(sample_id))
 
     assert response.status_code == 200
-    assert "<script>" in response.body.decode("utf-8")
-    assert "onerror=" in response.body.decode("utf-8")
+    body = response.body.decode("utf-8").lower()
+    assert "<script" not in body
+    assert "onerror" not in body
+    assert "javascript:" not in body
+    assert "alert(" not in body
+    assert "click" in body
+    assert "color: black" in body
     csp = response.headers["content-security-policy"]
     assert "sandbox" in csp
     assert "default-src 'none'" in csp
