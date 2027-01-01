@@ -22,8 +22,6 @@ _ALLOWED_FUNCTIONS = frozenset({"", "rgb", "rgba", "hsl", "hsla", "calc", "min",
 _PSEUDO_CLASSES = frozenset({"first-child", "last-child", "nth-child", "nth-of-type", "first-of-type",
                              "last-of-type", "hover", "empty"})
 _COMMENT = re.compile(r"/\*.*?(?:\*/|\Z)", re.S)
-_SELECTOR = re.compile(r"^[A-Za-z0-9_\-.#*:\s>+~()]+$")
-_NTH_ARGUMENT = re.compile(r"^(?:even|odd|[0-9n+\-\s]+)$", re.I)
 _VALUE = re.compile(r"^[A-Za-z0-9#%.,\s()+\-*/]+$")
 _FONT_FAMILY = re.compile(r"^[A-Za-z0-9 ,'\"_\-]+$")
 _FORBIDDEN_WORDS = ("url", "expression", "javascript", "behavior", "binding", "image", "src", "var(", "attr(", "env(")
@@ -31,17 +29,58 @@ _MAX_VALUE_LENGTH = 200
 
 
 def _selector_ok(selector: str) -> bool:
-    if not selector or not _SELECTOR.match(selector) or "::" in selector:
+    """Validate CSS selectors using bounded character-by-character parsing."""
+    if not selector or "::" in selector:
         return False
-    for match in re.finditer(r":([A-Za-z-]+)(\(([^)]*)\))?", selector):
-        name, _, argument = match.groups()
-        if name.lower() not in _PSEUDO_CLASSES:
+
+    allowed = set(
+        "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+        "0123456789_-.#* :>+~()"
+    )
+    if any(char not in allowed for char in selector):
+        return False
+
+    i = 0
+    length = len(selector)
+
+    while i < length:
+        if selector[i] != ":":
+            if selector[i] in "()":
+                return False
+            i += 1
+            continue
+
+        i += 1
+        name_start = i
+        while i < length and (selector[i].isalpha() or selector[i] == "-"):
+            i += 1
+
+        name = selector[name_start:i].lower()
+        if name not in _PSEUDO_CLASSES:
             return False
-        if argument is not None and not (name.lower().startswith("nth-") and _NTH_ARGUMENT.match(argument.strip())):
-            return False
-    # parentheses are only legal as the argument of an allowed functional pseudo-class matched above
-    stripped = re.sub(r":[A-Za-z-]+\([^)]*\)", "", selector)
-    return "(" not in stripped and ")" not in stripped
+
+        if i < length and selector[i] == "(":
+            if not name.startswith("nth-"):
+                return False
+
+            i += 1
+            arg_start = i
+            while i < length and selector[i] != ")":
+                if selector[i] not in "0123456789nN+- ":
+                    return False
+                i += 1
+
+            if i >= length:
+                return False
+
+            argument = selector[arg_start:i].strip().lower()
+            if argument not in ("even", "odd"):
+                if not argument or not any(c.isdigit() for c in argument):
+                    return False
+
+            i += 1
+
+    return True
 
 
 def _value_ok(prop: str, value: str) -> bool:
